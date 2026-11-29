@@ -124,8 +124,8 @@ class CryptoBuildRequest(BaseModel):
 class BacktestStartRequest(BaseModel):
     """Request to start an independent backtest."""
     factorJson: str = Field("", description="Path to factor library JSON")
-    factorSource: str = Field("custom", pattern="^(custom|combined|kelly_jkp)$",
-                              description="custom | combined | kelly_jkp")
+    factorSource: str = Field("custom", pattern="^(custom|combined|kelly_jkp|kelly_llm)$",
+                              description="custom | combined | kelly_jkp | kelly_llm (Kelly 153 + LLM factors)")
     configPath: Optional[str] = Field(None, description="Path to backtest config")
     portfolioMode: str = Field("long", pattern="^(long|short|long_short)$",
                                description="long | short | long_short")
@@ -2581,7 +2581,8 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
         market = dotenv.get("DEFAULT_MARKET", default_market)
         if req.portfolioOptimization and (market_mode != "us" or req.portfolioMode != "long_short"):
             raise ValueError("MAXSER-PR portfolio optimization currently requires US Long-Short mode")
-        if req.factorSource == "kelly_jkp" and market_mode != "us":
+        uses_kelly = req.factorSource in ("kelly_jkp", "kelly_llm")
+        if uses_kelly and market_mode != "us":
             raise ValueError("WRDS Kelly 153 only supports the US S&P 500 market")
         if market_mode == "crypto":
             source = "binance_futures"
@@ -2669,6 +2670,8 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
             factor_json_path = override_dir / f"{task_id}_{market_mode}_{market}_total_factors.json"
             temporary_factor_json = factor_json_path
             aggregate = _build_total_factor_library(market_mode, market, factor_json_path)
+            if req.factorSource == "kelly_llm" and not aggregate["factors"]:
+                raise ValueError("Kelly 153 + LLM needs at least one mined US factor in the factor library")
             task["config"]["factorJson"] = factor_json_path.name
             task["config"]["factorCount"] = len(aggregate["factors"])
             task["config"]["factorScope"] = f"{market_mode}/{market}/all-history"
@@ -2722,7 +2725,7 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
         task["config"]["model"] = selected_model
         task["config"]["retrainMonths"] = retrain_months
         task["config"]["minTrainYears"] = min_train_years
-        if req.factorSource == "kelly_jkp":
+        if uses_kelly:
             from quantaalpha.data.kelly_adapter import resolve_kelly_paths
             panel_path = resolve_kelly_paths(dotenv, PROJECT_ROOT)["panel"]
             if not panel_path.exists():
@@ -2758,6 +2761,14 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
                     .get("transaction_cost", 0.0005)
                 ),
             ]
+            if req.factorSource == "kelly_llm":
+                # The LLM formulas are evaluated on the daily WRDS Qlib data
+                # described by the override config, then aligned to month ends.
+                cmd.extend([
+                    "--llm-factor-json", factor_json_str,
+                    "--llm-config", config_path,
+                    "--llm-quality-filter", req.qualityFilter,
+                ])
             if req.portfolioOptimization:
                 cmd.append("--portfolio-optimization")
             if req.correlationPruning:

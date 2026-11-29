@@ -492,7 +492,7 @@ export async function warmCache(library?: string) {
 
 export interface BacktestStartParams {
   factorJson: string;
-  factorSource?: 'custom' | 'combined' | 'kelly_jkp';
+  factorSource?: 'custom' | 'combined' | 'kelly_jkp' | 'kelly_llm';
   configPath?: string;
   portfolioMode?: 'long' | 'short' | 'long_short';
   qualityFilter?: 'all' | 'high' | 'medium' | 'low';

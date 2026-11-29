@@ -164,6 +164,9 @@ def run_expanding_backtest(
     portfolio_optimization: bool = False,
     correlation_pruning: bool = False,
     correlation_threshold: float = 0.85,
+    llm_factor_json: str | Path | None = None,
+    llm_config: str | Path | None = None,
+    llm_quality_filter: str = "all",
 ) -> Path:
     import lightgbm as lgb
     from lightgbm import LGBMRegressor
@@ -185,6 +188,24 @@ def run_expanding_backtest(
     factors = [column for column in panel.columns if column not in ID_COLUMNS]
     if len(factors) != 153:
         raise ValueError(f"Expected 153 Kelly factors, found {len(factors)}")
+    llm_report: dict | None = None
+    llm_columns: list[str] = []
+    if llm_factor_json:
+        if not llm_config:
+            raise ValueError("--llm-factor-json requires --llm-config")
+        from quantaalpha.backtest.kelly_llm import add_llm_factors
+
+        print("[1/4] 计算 LLM 因子并对齐到 Kelly 月末面板 (permno, eom)", flush=True)
+        panel, llm_columns, llm_report = add_llm_factors(
+            panel, llm_config, llm_factor_json, llm_quality_filter
+        )
+        factors = factors + llm_columns
+        print(
+            f"[1/4] Kelly 153 + LLM {len(llm_columns)} factors "
+            f"(requested {llm_report['requested']}, "
+            f"Kelly rows with LLM values {llm_report['row_coverage']:.1%})",
+            flush=True,
+        )
     train_start_ts = pd.Timestamp(train_start)
     train_end_ts = pd.Timestamp(train_end)
     valid_start_ts = pd.Timestamp(valid_start)
@@ -268,7 +289,9 @@ def run_expanding_backtest(
         tune_factors = list(validation_factors.columns)
         correlation_keep = set(tune_factors)
         correlation_report["selection_score"] = "absolute_mean_validation_rank_ic"
-        correlation_report["scope"] = "kelly_factor_columns"
+        correlation_report["scope"] = (
+            "kelly_and_llm_factor_columns" if llm_columns else "kelly_factor_columns"
+        )
         print(
             f"[2/4] Correlation pruning: {correlation_report['before_count']} -> "
             f"{correlation_report['after_count']} factors "
@@ -490,13 +513,19 @@ def run_expanding_backtest(
         "missing_value_policy": "same_month_cross_sectional_median_after_rank; fully_missing_month=0",
         "correlation_pruning": correlation_report,
     }
+    factor_source = "kelly_llm" if llm_columns else "kelly_jkp"
+    if llm_report is not None:
+        llm_selected = [name for name in selected_last if name in set(llm_columns)]
+        llm_report = {**llm_report, "selected_last": len(llm_selected), "selected_last_names": llm_selected}
+        metrics["llm_factors"] = {key: value for key, value in llm_report.items() if key != "columns"}
+        metrics["kelly_factor_count_last"] = len(selected_last) - len(llm_selected)
 
     timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
-    stem = f"kelly_jkp_expanding_{timestamp}"
+    stem = f"kelly_jkp_{'llm_' if llm_columns else ''}expanding_{timestamp}"
     prediction_frame.to_parquet(output_dir / f"{stem}_predictions.parquet", index=False, compression="zstd")
     result = {
         "experiment_name": stem,
-        "factor_source": "kelly_jkp",
+        "factor_source": factor_source,
         "num_factors": len(selected_last),
         "metrics": metrics,
         "config": {
@@ -550,6 +579,9 @@ def main() -> None:
     parser.add_argument("--portfolio-optimization", action="store_true")
     parser.add_argument("--correlation-pruning", action="store_true")
     parser.add_argument("--correlation-threshold", type=float, default=0.85)
+    parser.add_argument("--llm-factor-json", help="LLM factor library added to the Kelly 153 factors")
+    parser.add_argument("--llm-config", help="Backtest YAML used to evaluate the LLM factors")
+    parser.add_argument("--llm-quality-filter", choices=["all", "high", "medium", "low"], default="all")
     args = parser.parse_args()
     run_expanding_backtest(
         panel_path=args.panel,
@@ -569,6 +601,9 @@ def main() -> None:
         portfolio_optimization=args.portfolio_optimization,
         correlation_pruning=args.correlation_pruning,
         correlation_threshold=args.correlation_threshold,
+        llm_factor_json=args.llm_factor_json,
+        llm_config=args.llm_config,
+        llm_quality_filter=args.llm_quality_filter,
     )
 
 

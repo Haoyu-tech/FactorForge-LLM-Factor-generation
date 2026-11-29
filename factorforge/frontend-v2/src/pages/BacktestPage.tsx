@@ -210,7 +210,9 @@ export const BacktestPage: React.FC = () => {
 
   // -- Local UI State --
   const selectedLibrary = '__all__';
-  const [factorSource, setFactorSource] = useState<'custom' | 'combined' | 'kelly_jkp'>('custom');
+  const [factorSource, setFactorSource] = useState<'custom' | 'combined' | 'kelly_jkp' | 'kelly_llm'>('custom');
+  // Both Kelly sources run the monthly WRDS Kelly engine; kelly_llm also adds the LLM factor library.
+  const isKellySource = factorSource === 'kelly_jkp' || factorSource === 'kelly_llm';
   const [portfolioMode, setPortfolioMode] = useState<'long' | 'short' | 'long_short'>('long_short');
   const [portfolioOptimization, setPortfolioOptimization] = useState(false);
   const [correlationPruning, setCorrelationPruning] = useState(true);
@@ -252,10 +254,10 @@ export const BacktestPage: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (backtestConfig?.region !== 'us' && factorSource === 'kelly_jkp') {
+    if (backtestConfig?.region !== 'us' && isKellySource) {
       setFactorSource('custom');
     }
-  }, [backtestConfig?.region, factorSource]);
+  }, [backtestConfig?.region, factorSource, isKellySource]);
 
   useEffect(() => {
     if (backtestConfig?.region !== 'us' || portfolioMode !== 'long_short') {
@@ -297,9 +299,13 @@ export const BacktestPage: React.FC = () => {
   }, [selectedLibrary, backtestConfig?.region, backtestConfig?.market]);
 
   useEffect(() => {
+    const llmCount = qualityFilter === 'all' ? qualityCounts.all : qualityCounts[qualityFilter];
     if (factorSource === 'kelly_jkp') {
       const key = String(kellyMissingThreshold);
       setFactorCount(backtestConfig?.kelly?.thresholdCounts?.[key] || 0);
+    } else if (factorSource === 'kelly_llm') {
+      const key = String(kellyMissingThreshold);
+      setFactorCount((backtestConfig?.kelly?.thresholdCounts?.[key] || 0) + llmCount);
     } else {
       setFactorCount(qualityFilter === 'all' ? qualityCounts.all : qualityCounts[qualityFilter]);
     }
@@ -325,7 +331,7 @@ export const BacktestPage: React.FC = () => {
   const handleStart = async () => {
     if (!backtestConfig?.supportedModels?.includes(kellyModel)) return;
     if (factorSource !== 'kelly_jkp' && !selectedLibrary) return;
-    if (factorSource === 'kelly_jkp' && !backtestConfig?.kelly?.ready) return;
+    if (isKellySource && !backtestConfig?.kelly?.ready) return;
     setIsStarting(true);
     try {
       await startBacktestTask({
@@ -410,7 +416,7 @@ export const BacktestPage: React.FC = () => {
   const benchmarkLabel = backtestConfig?.benchmark === '^GSPC'
     ? (zh ? '^GSPC（标普500指数）' : '^GSPC (S&P 500 Index)')
     : backtestConfig?.benchmark || '--';
-  const isKellyResult = task?.config?.factorSource === 'kelly_jkp';
+  const isKellyResult = task?.config?.factorSource === 'kelly_jkp' || task?.config?.factorSource === 'kelly_llm';
   const isCryptoMarket = backtestConfig?.region === 'crypto' || backtestConfig?.market === 'binance_usdm';
 
   return (
@@ -444,7 +450,7 @@ export const BacktestPage: React.FC = () => {
                 </p>
               )}
               <p className="text-muted-foreground">
-                {zh ? 'Custom 仅使用当前市场的自定义因子；Combined 将自定义因子与 Alpha158(20) 基线因子组合使用；WRDS Kelly 153 使用历史 S&P 500 成分股月频数据，仅限美股。' : 'Custom uses custom factors from the current market. Combined adds Alpha158(20) baseline factors. WRDS Kelly 153 uses monthly data for historical S&P 500 constituents and is available for US stocks only.'}
+                {zh ? 'Custom 仅使用当前市场的自定义因子；Combined 将自定义因子与 Alpha158(20) 基线因子组合使用；WRDS Kelly 153 使用历史 S&P 500 成分股月频数据，仅限美股；Kelly 153 + LLM 在 Kelly 153 之上加入总 LLM 因子库（每只股票取当月最后一个有效日频值，按 permno 与月末对齐）。' : 'Custom uses custom factors from the current market. Combined adds Alpha158(20) baseline factors. WRDS Kelly 153 uses monthly data for historical S&P 500 constituents and is available for US stocks only. Kelly 153 + LLM adds the full LLM factor library to Kelly 153, taking each stock\'s last valid daily value in the month and matching on permno and month end.'}
               </p>
             </div>
           </div>
@@ -475,7 +481,7 @@ export const BacktestPage: React.FC = () => {
           <div className="space-y-4">
             <div>
               <label className="block text-sm font-medium mb-2">因子源类型</label>
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
                 <button
                   onClick={() => setFactorSource('custom')}
                   disabled={isRunning}
@@ -508,10 +514,22 @@ export const BacktestPage: React.FC = () => {
                     {backtestConfig?.region !== 'us' ? (zh ? '仅限美股模式' : 'US stocks only') : (zh ? '历史 S&P 500 · 月频 Expanding Window' : 'Historical S&P 500 · Monthly expanding window')}
                   </span>
                 </button>
+                <button
+                  onClick={() => setFactorSource('kelly_llm')}
+                  disabled={isRunning || backtestConfig?.region !== 'us'}
+                  className={factorSource === 'kelly_llm'
+                    ? 'px-4 py-3 rounded-lg border text-sm font-medium border-primary bg-primary/10 text-primary'
+                    : `px-4 py-3 rounded-lg border text-sm font-medium border-input bg-background text-muted-foreground hover:border-primary/50 ${backtestConfig?.region !== 'us' ? 'opacity-50 cursor-not-allowed' : ''}`}
+                >
+                  Kelly 153 + LLM
+                  <span className="block text-xs font-normal mt-1">
+                    {backtestConfig?.region !== 'us' ? (zh ? '仅限美股模式' : 'US stocks only') : (zh ? 'Kelly 153 + 总 LLM 因子库 · 月频' : 'Kelly 153 + all LLM factors · Monthly')}
+                  </span>
+                </button>
               </div>
             </div>
 
-            {factorSource === 'kelly_jkp' ? (
+            {isKellySource ? (
               <div className="rounded-xl border border-primary/25 bg-primary/5 p-4 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -525,6 +543,19 @@ export const BacktestPage: React.FC = () => {
                     {backtestConfig?.kelly?.ready ? '数据已就绪' : '数据未生成'}
                   </Badge>
                 </div>
+
+                {factorSource === 'kelly_llm' && (
+                  <div className="rounded-lg border border-border/60 bg-background/60 p-3 text-xs space-y-1">
+                    <div className="text-sm font-medium">
+                      + {zh ? `美股 S&P 500 总 LLM 因子库：当前质量筛选下 ${qualityFilter === 'all' ? qualityCounts.all : qualityCounts[qualityFilter]} 个` : `US S&P 500 LLM factor library: ${qualityFilter === 'all' ? qualityCounts.all : qualityCounts[qualityFilter]} factors match the quality filter`}
+                    </div>
+                    <p className="text-muted-foreground">
+                      {zh
+                        ? 'LLM 公式在 WRDS 日频数据上计算，每只股票取当月最后一个有效值，按 permno 与月末并入 Kelly 面板（列名前缀 llm_）。LLM 因子与 Kelly 因子使用同一缺失率上限、横截面排序、相关性去冗余与模型。'
+                        : 'LLM formulas are computed on WRDS daily data; each stock keeps its last valid value in the month, joined to the Kelly panel on permno and month end (columns prefixed llm_). LLM and Kelly factors share the same missing-rate cap, cross-sectional ranking, correlation pruning and model.'}
+                    </p>
+                  </div>
+                )}
 
                 <div>
                   <label className="block text-sm font-medium mb-2">训练样本缺失率上限</label>
@@ -630,7 +661,7 @@ export const BacktestPage: React.FC = () => {
               </div>
             )}
 
-            {factorSource !== 'kelly_jkp' && (
+            {!isKellySource && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-border/60 bg-background/50 p-4">
                 <div>
                   <label className="block text-sm font-medium mb-2">Expanding Window 重新训练间隔</label>
@@ -711,7 +742,7 @@ export const BacktestPage: React.FC = () => {
                 </div>
               </div>
               <p className="text-xs text-muted-foreground mt-2">
-                {factorSource === 'kelly_jkp'
+                {isKellySource
                   ? 'Kelly 使用月频 Expanding Window；进入测试期后训练窗口持续扩张。'
                   : 'Custom / Combined 使用日频 Expanding Window；验证集只选择模型复杂度，测试期按上方间隔扩展历史并重新训练。'}
               </p>
@@ -936,7 +967,7 @@ export const BacktestPage: React.FC = () => {
               <Button
                 variant="primary"
                 onClick={handleStart}
-                disabled={backendAvailable === false || !modelBackendReady || isStarting || (factorSource === 'kelly_jkp' ? !backtestConfig?.kelly?.ready : !selectedLibrary)}
+                disabled={backendAvailable === false || !modelBackendReady || isStarting || (isKellySource ? !backtestConfig?.kelly?.ready : !selectedLibrary) || (factorSource === 'kelly_llm' && (qualityFilter === 'all' ? qualityCounts.all : qualityCounts[qualityFilter]) === 0)}
               >
                 {isStarting ? (
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
@@ -1044,7 +1075,7 @@ export const BacktestPage: React.FC = () => {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs text-muted-foreground [&>div]:min-w-0 [&>div]:[overflow-wrap:anywhere]">
               <div>任务 ID: <span className="font-mono text-foreground">{task.taskId}</span></div>
               <div>开始时间: {new Date(task.createdAt).toLocaleTimeString()}</div>
-              <div>因子源: {task.config?.factorSource === 'kelly_jkp' ? 'WRDS Kelly 153' : (task.config?.factorJson || selectedLibrary)}</div>
+              <div>因子源: {task.config?.factorSource === 'kelly_jkp' ? 'WRDS Kelly 153' : task.config?.factorSource === 'kelly_llm' ? `WRDS Kelly 153 + LLM (${task.config?.factorCount ?? '--'})` : (task.config?.factorJson || selectedLibrary)}</div>
               <div>方向: {task.config?.portfolioMode || portfolioMode} · 模型: {(task.config?.model || task.config?.kellyModel || kellyModel).toUpperCase()}</div>
             </div>
           </CardContent>
