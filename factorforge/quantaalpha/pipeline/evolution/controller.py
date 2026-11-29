@@ -52,6 +52,15 @@ class EvolutionConfig:
     # Top percent threshold when parent_selection_strategy = "top_percent_plus_random"
     top_percent_threshold: float = 0.3
 
+    # Crossover elitism. Crossover normally draws parents only from the two most
+    # recent rounds, so a strong trajectory drops out two rounds after it
+    # appears. The elite_size best trajectories in the whole pool are added to
+    # every crossover's candidates (0 disables). An elite is injected into at
+    # most elite_max_parent_rounds crossover rounds outside its normal window,
+    # so one trajectory cannot be the parent of every later round.
+    elite_size: int = 2
+    elite_max_parent_rounds: int = 3
+
     # Enable parallel execution within each round
     parallel_enabled: bool = False
     
@@ -538,7 +547,54 @@ class EvolutionController:
         self._crossover_idx = 0
         logger.info(f"Prepared {len(self._crossover_groups)} crossover groups from {len(candidates)} candidates")
     
+    # A parent at most this many rounds older than its child is inside the
+    # normal crossover window (latest mutation + latest crossover round, or the
+    # two latest crossover rounds when mutation is off).
+    _NATURAL_PARENT_GAP = 2
+
     def _get_crossover_candidates(self) -> list[StrategyTrajectory]:
+        """Recent-round crossover candidates plus the pool's elite trajectories."""
+        candidates = self._get_recent_crossover_candidates()
+        elites = self._get_elite_candidates()
+        present = {t.trajectory_id for t in candidates}
+        injected = [t for t in elites if t.trajectory_id not in present]
+        if injected:
+            logger.info(
+                "Elitism: adding " + ", ".join(
+                    f"{t.trajectory_id} (round {t.round_idx}, score {t.get_evolution_score():.1f})"
+                    for t in injected
+                ) + " to crossover candidates"
+            )
+        return candidates + injected
+
+    def _elite_injection_rounds(self, trajectory: StrategyTrajectory) -> int:
+        """Crossover rounds in which ``trajectory`` was a parent outside its window."""
+        return len({
+            child.round_idx
+            for child in self.pool.get_by_phase(RoundPhase.CROSSOVER)
+            if trajectory.trajectory_id in (child.parent_ids or [])
+            and child.round_idx - trajectory.round_idx > self._NATURAL_PARENT_GAP
+        })
+
+    def _get_elite_candidates(self) -> list[StrategyTrajectory]:
+        """Best ``elite_size`` successful trajectories that have not hit the reuse cap."""
+        if self.config.elite_size <= 0:
+            return []
+        ranked = sorted(
+            (t for t in self.pool.get_all() if t.is_successful()),
+            key=lambda t: t.get_evolution_score() or 0,
+            reverse=True,
+        )
+        elites = []
+        for trajectory in ranked:
+            if self._elite_injection_rounds(trajectory) >= self.config.elite_max_parent_rounds:
+                continue
+            elites.append(trajectory)
+            if len(elites) == self.config.elite_size:
+                break
+        return elites
+
+    def _get_recent_crossover_candidates(self) -> list[StrategyTrajectory]:
         """
         Get candidates for crossover from the two most recent relevant rounds.
         
@@ -835,6 +891,8 @@ class EvolutionController:
                 "mutation_enabled": self.config.mutation_enabled,
                 "crossover_enabled": self.config.crossover_enabled,
                 "crossover_size": self.config.crossover_size,
+                "elite_size": self.config.elite_size,
+                "elite_max_parent_rounds": self.config.elite_max_parent_rounds,
                 "crossover_n": self.config.crossover_n,
             }
         }
