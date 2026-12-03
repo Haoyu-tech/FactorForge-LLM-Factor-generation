@@ -49,6 +49,6 @@ The Python package keeps the name `quantaalpha` for compatibility with the exist
 
 ## Foundations
 
-FactorForge extends [QuantaAlpha](https://github.com/QuantaAlpha/QuantaAlpha) ([arXiv:2602.07085](https://arxiv.org/abs/2602.07085)). It keeps QuantaAlpha's Python package name and the original author metadata in `pyproject.toml`, and uses Qlib, RD-Agent, FastAPI, React and LightGBM, among other components. QuantaAlpha's original documentation is kept in [QUANTAALPHA_EN.md](QUANTAALPHA_EN.md) (简体中文: [QUANTAALPHA.md](QUANTAALPHA.md)).
+FactorForge extends [QuantaAlpha](https://github.com/QuantaAlpha/QuantaAlpha) ([arXiv:2602.07085](https://arxiv.org/abs/2602.07085)). It keeps QuantaAlpha's Python package name and the original author metadata in `pyproject.toml`, and uses Qlib, RD-Agent, FastAPI, React and LightGBM, among other components. QuantaAlpha's original documentation is kept in [QUANTAALPHA_EN.md](QUANTAALPHA_EN.md) (简体中文: [QUANTAALPHA.md](QUANTAALPHA.md)), and its MIT license notice in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Results are research outputs, not a certification of trading performance.

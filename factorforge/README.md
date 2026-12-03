@@ -49,6 +49,6 @@ Python 包名保留为 `quantaalpha`，以兼容原有代码。
 
 ## 项目基础
 
-FactorForge 基于 [QuantaAlpha](https://github.com/QuantaAlpha/QuantaAlpha)（[arXiv:2602.07085](https://arxiv.org/abs/2602.07085)）扩展，保留其 Python 包名和 `pyproject.toml` 中的原作者信息，并使用 Qlib、RD-Agent、FastAPI、React、LightGBM 等组件。QuantaAlpha 的原始文档保留在 [QUANTAALPHA.md](QUANTAALPHA.md)（English: [QUANTAALPHA_EN.md](QUANTAALPHA_EN.md)）。
+FactorForge 基于 [QuantaAlpha](https://github.com/QuantaAlpha/QuantaAlpha)（[arXiv:2602.07085](https://arxiv.org/abs/2602.07085)）扩展，保留其 Python 包名和 `pyproject.toml` 中的原作者信息，并使用 Qlib、RD-Agent、FastAPI、React、LightGBM 等组件。QuantaAlpha 的原始文档保留在 [QUANTAALPHA.md](QUANTAALPHA.md)（English: [QUANTAALPHA_EN.md](QUANTAALPHA_EN.md)），其 MIT 许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 研究结果仅供研究参考，不代表实盘交易表现。
