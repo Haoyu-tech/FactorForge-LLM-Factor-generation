@@ -189,4 +189,4 @@ Existing tests cover parts of scoring and cache cleanup. They do not replace mar
 
 ## Foundations
 
-FactorForge extends QuantaAlpha and preserves its package name and original author metadata. It uses Qlib, FastAPI, React and LightGBM, among other components. See the [inherited framework documentation](factorforge/README_EN.md) for the underlying project.
+FactorForge extends QuantaAlpha and preserves its package name and original author metadata. It uses Qlib, FastAPI, React and LightGBM, among other components. See the [inherited framework documentation](factorforge/QUANTAALPHA_EN.md) for the underlying project.
