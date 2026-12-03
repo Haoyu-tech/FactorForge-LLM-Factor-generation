@@ -91,6 +91,13 @@ evolution:
   # Top percent threshold (only when parent_selection_strategy = "top_percent_plus_random")
   top_percent_threshold: 0.3
 
+  # Crossover elitism: the elite_size best trajectories in the whole pool are added
+  # to every crossover's parent candidates (0 disables), so a strong trajectory is
+  # not dropped two rounds after it appears. Each elite is injected into at most
+  # elite_max_parent_rounds crossover rounds beyond its normal recent-round window.
+  elite_size: 2
+  elite_max_parent_rounds: 3
+
   # Fresh start: true=each experiment starts with empty trajectory pool; false=load existing if available
   fresh_start: true
 

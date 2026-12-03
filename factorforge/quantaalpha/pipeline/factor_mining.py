@@ -344,6 +344,8 @@ def run_evolution_loop(
     crossover_enabled = bool(evolution_cfg.get("crossover_enabled", True))
     parent_selection_strategy = str(evolution_cfg.get("parent_selection_strategy", "best"))
     top_percent_threshold = float(evolution_cfg.get("top_percent_threshold", 0.3))
+    elite_size = int(evolution_cfg.get("elite_size", 2))
+    elite_max_parent_rounds = int(evolution_cfg.get("elite_max_parent_rounds", 3))
     log_root = str(logger.log_trace_path)
     parallel_enabled = bool(evolution_cfg.get("parallel_enabled", False))
     fresh_start = bool(evolution_cfg.get("fresh_start", True))
@@ -371,6 +373,11 @@ def run_evolution_loop(
     logger.info(f"Generated {len(directions)} exploration directions")
     for i, d in enumerate(directions):
         logger.info(f"  Direction {i}: {d}")
+    try:
+        from quantaalpha.utils.run_record import write_directions
+        write_directions(Path(log_root), initial_direction, directions)
+    except OSError as error:
+        logger.warning(f"Could not save the planned directions: {error}")
 
     pool_save_path = Path(log_root) / "trajectory_pool.json"
     mutation_prompt_path = Path(__file__).parent / "prompts" / "evolution_prompts.yaml"
@@ -388,6 +395,8 @@ def run_evolution_loop(
         prefer_diverse_crossover=True,
         parent_selection_strategy=parent_selection_strategy,
         top_percent_threshold=top_percent_threshold,
+        elite_size=elite_size,
+        elite_max_parent_rounds=elite_max_parent_rounds,
         parallel_enabled=parallel_enabled,
         pool_save_path=str(pool_save_path),
         mutation_prompt_path=str(mutation_prompt_path) if mutation_prompt_path.exists() else None,
