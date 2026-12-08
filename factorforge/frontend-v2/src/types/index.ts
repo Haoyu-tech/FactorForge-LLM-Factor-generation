@@ -1,3 +1,4 @@
+import type { MarketId } from '@/utils/markets';
 // Task status. `cancelled` is what the backend sets when a run is stopped from
 // the UI (DELETE /api/v1/mining/{id}); it was missing here, so callers silently
 // treated a stopped run as still running.
@@ -31,7 +32,7 @@ export interface TaskConfig {
   modelName?: string;
 
   // Backtest configuration
-  market?: 'csi300' | 'csi500' | 'sp500';
+  market?: MarketId;
   /** Set by the backend when the run starts. */
   marketMode?: 'us' | 'cn' | 'crypto';
   startDate?: string;

@@ -48,8 +48,10 @@ def get_market_profile(environment: dict[str, str] | None = None) -> MarketProfi
             classification_fields=("sw_l1", "sw_l2", "sw_l3"),
             primary_classification="sw_l1", robustness_classification="sw_l2",
         )
+    from quantaalpha.market.universes import US_MARKET_LABELS, us_market
+    market = us_market(market)
     return MarketProfile(
-        mode="us", region="us", instrument="sp500", name="S&P 500",
+        mode="us", region="us", instrument=market, name=US_MARKET_LABELS[market],
         classification_fields=("gsector", "ggroup", "gind", "gsubind"),
         primary_classification="gsector", robustness_classification="ggroup",
     )

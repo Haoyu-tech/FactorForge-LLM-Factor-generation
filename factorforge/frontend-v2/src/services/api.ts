@@ -5,6 +5,7 @@
  * Uses fetch (no extra dependency) with the Vite proxy (/api -> localhost:8000).
  */
 
+import type { MarketId } from '@/utils/markets';
 import type {
   ApiResponse,
   Factor,
@@ -85,7 +86,7 @@ export interface MiningStartParams {
   evaluationFrequencies?: Array<'day' | 'week' | 'month'>;
   dataSource?: 'qlib' | 'wrds' | 'cn_duckdb' | 'binance_futures';
   marketMode?: 'us' | 'cn' | 'crypto';
-  market?: 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm';
+  market?: MarketId;
   excludeSt?: boolean;
   excludeNewStocks?: boolean;
   excludeChiNext?: boolean;
@@ -160,6 +161,7 @@ export async function checkResearchDirection(params: {
   direction: string;
   marketMode: 'us' | 'cn' | 'crypto';
   dataSource?: string;
+  market?: string;
 }) {
   return request<DirectionCheckResult>('/api/v1/research/check-direction', {
     method: 'POST',
@@ -178,10 +180,10 @@ export async function getWrdsStatus() {
   return request<any>('/api/v1/wrds/status');
 }
 
-export async function startWrdsBuild(startDate: string, endDate: string) {
+export async function startWrdsBuild(startDate: string, endDate: string, store: 'sp500' | 'crsp_all' = 'sp500') {
   return request<{ taskId: string; task: Task }>('/api/v1/wrds/build', {
     method: 'POST',
-    body: JSON.stringify({ startDate, endDate }),
+    body: JSON.stringify({ startDate, endDate, store }),
   });
 }
 
@@ -326,6 +328,27 @@ export interface RunDetail extends RunSummary {
     decision: boolean | null;
     rankIc: number | null;
     evolutionScore: number | null;
+    /** Net annual return of the round's best factor (long–short; long leg in CN mode). */
+    annualizedReturn: number | null;
+    sharpe: number | null;
+    maxDrawdown: number | null;
+    /** Opening sentences of the LLM's hypothesis evaluation. */
+    verdict: string;
+    /**
+     * The parent result the LLM compared this round with (its best parent's best
+     * factor). Null for original rounds and for runs recorded before baselines.
+     */
+    baseline: {
+      trajectoryId: string | null;
+      phase: string | null;
+      roundIdx: number | null;
+      /** Set when the parent was seeded from an earlier run. */
+      seedFrom: string | null;
+      factorName: string | null;
+      evolutionScore: number | null;
+    } | null;
+    /** For mutation rounds: 'refine' or 'orthogonal'. */
+    mutationMode: string | null;
   }[];
   /** Top factors from the run's library, computed as the live dashboard does. */
   factorMetrics: RealtimeMetrics | null;
@@ -356,13 +379,13 @@ export interface FactorListParams {
   offset?: number;
   library?: string;
   marketMode?: 'us' | 'cn' | 'crypto';
-  market?: 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm';
+  market?: MarketId;
 }
 
 export interface FactorLibraryScope {
   filename: string;
   marketMode: 'us' | 'cn' | 'crypto';
-  market: 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm';
+  market: MarketId;
   label: string;
 }
 
@@ -413,7 +436,7 @@ export async function getFactorSplitEvaluation(
 export async function deleteFactors(
   factorIds: string[],
   library?: string,
-  scope?: { marketMode: 'us' | 'cn' | 'crypto'; market: 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm' },
+  scope?: { marketMode: 'us' | 'cn' | 'crypto'; market: MarketId },
 ) {
   return request<{ deleted: string[]; deletedCount: number; remaining: number; library: string }>(
     '/api/v1/factors/delete',

@@ -16,6 +16,7 @@ being guessed.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -99,6 +100,23 @@ def _start_from_name(name: str) -> str | None:
         return None
 
 
+_SENTENCE_END = re.compile(r"(?<=[.!?。])\s+")
+VERDICT_MAX_CHARS = 280
+
+
+def _verdict(evaluation: str) -> str:
+    """Opening sentences of the LLM's hypothesis evaluation, where it states its verdict."""
+    text = " ".join(str(evaluation or "").split())
+    out = ""
+    for sentence in _SENTENCE_END.split(text):
+        if out and len(out) + 1 + len(sentence) > VERDICT_MAX_CHARS:
+            break
+        out = f"{out} {sentence}".strip()
+        if len(out) >= VERDICT_MAX_CHARS // 2:
+            break
+    return out if len(out) <= VERDICT_MAX_CHARS else out[:VERDICT_MAX_CHARS - 1].rstrip() + "…"
+
+
 def _best_round(rounds: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The round the pipeline itself ranks highest, by evolution score."""
     scored = [r for r in rounds if r["metrics"].get("evolution_score") is not None]
@@ -172,6 +190,13 @@ def summarize_run(log_root: Path, factorlib_dir: Path, *, detail: bool = False) 
                 "decision": r["decision"],
                 "rankIc": r["metrics"].get("RankIC"),
                 "evolutionScore": r["metrics"].get("evolution_score"),
+                # Same factor as rankIc: the round's best by evolution score.
+                "annualizedReturn": r["metrics"].get("annualized_return"),
+                "sharpe": r["metrics"].get("information_ratio"),
+                "maxDrawdown": r["metrics"].get("max_drawdown"),
+                "verdict": _verdict(r.get("hypothesisEvaluation", "")),
+                "baseline": r.get("baseline"),
+                "mutationMode": r.get("mutationMode"),
             }
             for r in rounds or []
         ]

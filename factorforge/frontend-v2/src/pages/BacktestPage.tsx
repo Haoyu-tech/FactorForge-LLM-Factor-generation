@@ -1,3 +1,4 @@
+import { marketLabel as marketLabelFor, type MarketId } from '@/utils/markets';
 import { useLanguage } from '@/context/LanguageContext';
 import React, { useState, useEffect, useRef } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card';
@@ -275,7 +276,7 @@ export const BacktestPage: React.FC = () => {
     (async () => {
       try {
         const marketMode = backtestConfig?.region === 'crypto' ? 'crypto' : (backtestConfig?.region === 'cn' ? 'cn' : 'us');
-        const scopedMarket = (backtestConfig?.market || (marketMode === 'crypto' ? 'binance_usdm' : marketMode === 'cn' ? 'csi300' : 'sp500')) as 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm';
+        const scopedMarket = (backtestConfig?.market || (marketMode === 'crypto' ? 'binance_usdm' : marketMode === 'cn' ? 'csi300' : 'sp500')) as MarketId;
         const scope = { library: '__all__', marketMode, market: scopedMarket, limit: 1 } as const;
         const [allResp, highResp, mediumResp, lowResp] = await Promise.all([
           getFactors(scope),
@@ -404,15 +405,7 @@ export const BacktestPage: React.FC = () => {
 
   // Extract metrics from task
   const metrics = task?.metrics || {};
-  const marketLabel = backtestConfig?.market === 'sp500'
-    ? (zh ? 'S&P 500（标普500）' : 'S&P 500')
-    : backtestConfig?.market === 'csi500'
-      ? (zh ? 'CSI 500（中证500）' : 'CSI 500')
-      : backtestConfig?.market === 'csi300'
-        ? (zh ? 'CSI 300（沪深300）' : 'CSI 300')
-        : backtestConfig?.market === 'binance_usdm'
-          ? (zh ? 'Binance USDⓈ-M USDT 永续' : 'Binance USDⓈ-M USDT perpetuals')
-          : backtestConfig?.market === 'sme_composite' ? (zh ? '中小综指' : 'SME Composite') : backtestConfig?.market || '--';
+  const marketLabel = marketLabelFor(backtestConfig?.market, zh);
   const benchmarkLabel = backtestConfig?.benchmark === '^GSPC'
     ? (zh ? '^GSPC（标普500指数）' : '^GSPC (S&P 500 Index)')
     : backtestConfig?.benchmark || '--';
@@ -1183,6 +1176,78 @@ export const BacktestPage: React.FC = () => {
                   每个{isKellyResult ? '月' : '交易日'}按模型预测值排序并等量分成10组；第1组分数最低，第10组分数最高。各组等权并扣除5 bps换手成本。
                 </p>
                 <DecileReturnChart analytics={metrics.decile_analytics} />
+              </div>
+            )}
+
+            {metrics.jkp_r2 && (
+              <div className="pt-4 border-t border-border/50 space-y-3">
+                <h4 className="text-sm font-medium flex items-center gap-2">
+                  <BarChart3 className="h-4 w-4 text-primary" />
+                  样本内截面解释力：单因子 vs. 单因子 + JKP 153
+                </h4>
+                {metrics.jkp_r2.available ? (
+                  <>
+                    <p className="text-xs text-muted-foreground">
+                      测试期每月末对下月超额收益（JKP ret_exc_lead1m）做截面 OLS，报告各月调整 R² 的均值：
+                      仅该信号、仅 JKP {metrics.jkp_r2.characteristics} 个特征、JKP + 该信号。所有变量为当月截面秩并映射到 [−0.5, 0.5]，缺失记 0；
+                      样本为策略可交易且有下月收益的股票。ΔR² 与 Fama-MacBeth 斜率的 t 值为 Newey-West 调整。
+                      注意：这是样本内 R²（每月斜率用当月收益估计，会吸收当月实现的风格/行业收益），不是预测 R²；
+                      不能与 Gu, Kelly &amp; Xiu (2020) 的样本外 R²<sub>oos</sub>（约 0.1%–0.4%）直接比较。
+                    </p>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-sm">
+                        <thead className="text-muted-foreground border-b border-border/50">
+                          <tr>
+                            <th className="text-left py-2 pr-4">信号</th>
+                            <th className="text-right py-2 px-2">月数</th>
+                            <th className="text-right py-2 px-2">平均股票数</th>
+                            <th className="text-right py-2 px-2">单因子 R²</th>
+                            <th className="text-right py-2 px-2">JKP 153 R²</th>
+                            <th className="text-right py-2 px-2">JKP 153 + 因子 R²</th>
+                            <th className="text-right py-2 px-2">增量 ΔR² (t)</th>
+                            <th className="text-right py-2 px-2">斜率 t（单独）</th>
+                            <th className="text-right py-2 px-2">斜率 t（控制 JKP）</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(metrics.jkp_r2.signals || []).map((row: any) => {
+                            const pct = (v: number | null | undefined, digits = 2) =>
+                              v == null ? '--' : `${(v * 100).toFixed(digits)}%`;
+                            const num = (v: number | null | undefined) => (v == null ? '--' : v.toFixed(2));
+                            if (!row.months) {
+                              return (
+                                <tr key={row.name} className="border-b border-border/30 text-muted-foreground">
+                                  <td className="py-2 pr-4">{row.name}</td>
+                                  <td className="text-right py-2 px-2" colSpan={8}>样本不足，未计算</td>
+                                </tr>
+                              );
+                            }
+                            return (
+                              <tr key={row.name} className={`border-b border-border/30 ${row.kind === 'model' ? 'font-medium' : ''}`}>
+                                <td className="py-2 pr-4 [overflow-wrap:anywhere]">
+                                  {row.kind === 'model' ? '模型信号（实际交易）' : row.name}
+                                  {row.kind !== 'model' && !row.in_model && (
+                                    <span className="ml-2 text-xs text-muted-foreground">（相关性去冗余已剔除）</span>
+                                  )}
+                                </td>
+                                <td className="text-right py-2 px-2">{row.months}</td>
+                                <td className="text-right py-2 px-2">{row.average_stocks != null ? Math.round(row.average_stocks) : '--'}</td>
+                                <td className="text-right py-2 px-2">{pct(row.adj_r2_signal)}</td>
+                                <td className="text-right py-2 px-2">{pct(row.adj_r2_jkp)}</td>
+                                <td className="text-right py-2 px-2">{pct(row.adj_r2_combined)}</td>
+                                <td className="text-right py-2 px-2">{pct(row.delta_adj_r2, 3)} ({num(row.delta_adj_r2_t)})</td>
+                                <td className="text-right py-2 px-2">{num(row.slope_alone_t)}</td>
+                                <td className="text-right py-2 px-2">{num(row.slope_with_jkp_t)}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-xs text-muted-foreground">未计算：{metrics.jkp_r2.reason}</p>
+                )}
               </div>
             )}
 

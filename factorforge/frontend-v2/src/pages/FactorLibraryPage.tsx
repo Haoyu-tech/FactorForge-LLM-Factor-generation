@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { US_MARKET_OPTIONS, type MarketId } from '@/utils/markets';
 import { useLanguage } from '@/context/LanguageContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -31,10 +32,12 @@ export const FactorLibraryPage: React.FC = () => {
     catch { return {}; }
   })();
   const [marketMode, setMarketMode] = useState<'us' | 'cn' | 'crypto'>(savedMarket.marketMode === 'crypto' ? 'crypto' : (savedMarket.marketMode === 'cn' ? 'cn' : 'us'));
-  const [market, setMarket] = useState<'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm'>(
+  const [market, setMarket] = useState<MarketId>(
     savedMarket.marketMode === 'crypto' ? 'binance_usdm' : savedMarket.marketMode === 'cn' && ['csi300', 'csi500', 'sme_composite'].includes(savedMarket.defaultMarket)
       ? savedMarket.defaultMarket
-      : 'sp500'
+      : savedMarket.marketMode !== 'cn' && US_MARKET_OPTIONS.some((option) => option.id === savedMarket.defaultMarket)
+        ? savedMarket.defaultMarket
+        : 'sp500'
   );
   const [factors, setFactors] = useState<Factor[]>([]);
   const [filteredFactors, setFilteredFactors] = useState<Factor[]>([]);
@@ -143,7 +146,7 @@ export const FactorLibraryPage: React.FC = () => {
     setSelectedLibrary('');
   };
 
-  const changeMarket = (next: 'csi300' | 'csi500' | 'sme_composite') => {
+  const changeMarket = (next: MarketId) => {
     setMarket(next);
     setSelectedLibrary('');
   };
@@ -306,10 +309,22 @@ export const FactorLibraryPage: React.FC = () => {
             <option value="cn">{language === 'zh' ? 'A股因子库' : 'China A-share factor libraries'}</option>
             <option value="crypto">{language === 'zh' ? 'Crypto 永续因子库' : 'Crypto perpetual factor libraries'}</option>
           </select>
+          {marketMode === 'us' && (
+            <select
+              value={market}
+              onChange={(event) => changeMarket(event.target.value as MarketId)}
+              className="rounded-lg border border-input bg-background px-3 py-2 text-sm font-medium"
+              aria-label={language === 'zh' ? '美股股票池' : 'US universe'}
+            >
+              {US_MARKET_OPTIONS.map((option) => (
+                <option key={option.id} value={option.id}>{language === 'zh' ? option.zh : option.en}</option>
+              ))}
+            </select>
+          )}
           {marketMode === 'cn' && (
             <select
               value={market}
-              onChange={(event) => changeMarket(event.target.value as 'csi300' | 'csi500' | 'sme_composite')}
+              onChange={(event) => changeMarket(event.target.value as MarketId)}
               className="rounded-lg border border-input bg-background px-3 py-2 text-sm font-medium"
               aria-label={language === 'zh' ? 'A股指数成分股' : 'A-share universe'}
             >

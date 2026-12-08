@@ -134,13 +134,8 @@ class FactorLibraryManager:
         library_metadata = self.data.setdefault("metadata", {})
         library_metadata["market_mode"] = market_mode
         library_metadata["market"] = market
-        library_metadata["scope_label"] = {
-            "sp500": "S&P 500",
-            "csi300": "沪深300",
-            "csi500": "中证500",
-            "sme_composite": "中小综指",
-            "binance_usdm": "Binance USDT 永续",
-        }.get(market, market)
+        from quantaalpha.market.universes import MARKET_LABELS
+        library_metadata["scope_label"] = MARKET_LABELS.get(market, market)
         split_windows = {
             "train": [os.environ.get("TRAIN_START_DATE"), os.environ.get("TRAIN_END_DATE")],
             "valid": [os.environ.get("VALID_START_DATE"), os.environ.get("VALID_END_DATE")],

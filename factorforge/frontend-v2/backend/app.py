@@ -38,6 +38,9 @@ if str(PROJECT_ROOT) not in sys.path:
 DOTENV_PATH = PROJECT_ROOT / ".env"
 
 from quantaalpha.utils.file_cache import FileStatCache  # noqa: E402  (needs PROJECT_ROOT on sys.path)
+from quantaalpha.market.universes import (  # noqa: E402
+    MARKET_LABELS, MARKET_PATTERN, US_MARKET_LABELS, is_crsp_all, us_market, wrds_qlib_dir,
+)
 
 # ---------------------------------------------------------------------------
 # FastAPI app
@@ -75,7 +78,7 @@ class MiningStartRequest(BaseModel):
     )
     dataSource: str = Field("wrds", pattern="^(qlib|wrds|cn_duckdb|binance_futures)$")
     marketMode: str = Field("us", pattern="^(us|cn|crypto)$")
-    market: str = Field("sp500", pattern="^(sp500|csi300|csi500|sme_composite|binance_usdm)$")
+    market: str = Field("sp500", pattern=MARKET_PATTERN)
     excludeSt: bool = Field(True, description="Exclude ST stocks on each observation date")
     excludeNewStocks: bool = Field(True, description="Exclude newly listed stocks")
     excludeChiNext: bool = Field(False, description="Exclude ChiNext stocks")
@@ -94,7 +97,7 @@ class FactorDeleteRequest(BaseModel):
     factorIds: List[str] = Field(..., min_length=1, description="Factor IDs to delete")
     library: Optional[str] = Field(None, description="Factor library JSON filename")
     marketMode: Optional[str] = Field(None, pattern="^(us|cn|crypto)$")
-    market: Optional[str] = Field(None, pattern="^(sp500|csi300|csi500|sme_composite|binance_usdm)$")
+    market: Optional[str] = Field(None, pattern=MARKET_PATTERN)
 
 
 class FactorCorrelationRequest(BaseModel):
@@ -108,6 +111,8 @@ class FactorCorrelationRequest(BaseModel):
 class WrdsBuildRequest(BaseModel):
     startDate: str = Field("1925-12-31")
     endDate: str = Field("2025-12-31")
+    store: str = Field("sp500", pattern="^(sp500|crsp_all)$",
+                       description="sp500: historical S&P 500 store; crsp_all: all-market CRSP store")
 
 
 class ChinaBuildRequest(BaseModel):
@@ -165,6 +170,7 @@ class SystemConfigUpdate(BaseModel):
     WRDS_ROOT: Optional[str] = None
     IBES_ROOT: Optional[str] = None
     WRDS_QLIB_DATA_DIR: Optional[str] = None
+    WRDS_ALL_QLIB_DATA_DIR: Optional[str] = None
     MARKET_MODE: Optional[str] = None
     DEFAULT_MARKET: Optional[str] = None
     CN_DUCKDB_PATH: Optional[str] = None
@@ -268,6 +274,8 @@ def _record_llm_usage(task: Dict[str, Any], line: str) -> bool:
         record = json.loads(line.split(_LLM_USAGE_MARKER, 1)[1].strip())
         prompt = int(record.get("prompt") or 0)
         completion = int(record.get("completion") or 0)
+        # A side model inside one call reports calls=0; older lines omit it.
+        calls = int(record.get("calls", 1))
     except (ValueError, TypeError, IndexError, AttributeError):
         return False
     cost = _coerce_cost(record.get("costUsd"))
@@ -276,7 +284,7 @@ def _record_llm_usage(task: Dict[str, Any], line: str) -> bool:
     usage["promptTokens"] += prompt
     usage["completionTokens"] += completion
     usage["totalTokens"] += prompt + completion
-    usage["calls"] += 1
+    usage["calls"] += calls
     if cost is not None:
         usage["costUsd"] = (usage.get("costUsd") or 0.0) + cost
 
@@ -298,7 +306,7 @@ def _record_llm_usage(task: Dict[str, Any], line: str) -> bool:
     row["promptTokens"] += prompt
     row["completionTokens"] += completion
     row["totalTokens"] += prompt + completion
-    row["calls"] += 1
+    row["calls"] += calls
     if cost is not None:
         row["costUsd"] = (row["costUsd"] or 0.0) + cost
     rows.sort(key=lambda r: r["totalTokens"], reverse=True)
@@ -450,14 +458,15 @@ def _apply_llm_backend_env(env: Dict[str, str], dotenv: Dict[str, str]) -> None:
         env["BACKEND"] = "quantaalpha.llm.rdagent_codex_backend.CodexCLIAPIBackend"
 
 
-def _qlib_dir_for_market(market_mode: str, data_source: Optional[str], dotenv: Dict[str, str]) -> Optional[str]:
+def _qlib_dir_for_market(market_mode: str, data_source: Optional[str], dotenv: Dict[str, str],
+                         market: Optional[str] = None) -> Optional[str]:
     """The Qlib store a mining run for this market reads, as _run_mining resolves it."""
     if market_mode == "crypto":
         return dotenv.get("CRYPTO_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "binance_usdm"))
     if market_mode == "cn":
         return dotenv.get("CN_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "cn_market"))
-    if (data_source or "wrds") == "wrds":
-        return dotenv.get("WRDS_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "wrds_sp500"))
+    if (data_source or "wrds") == "wrds" or is_crsp_all(market):
+        return wrds_qlib_dir(market, dotenv, PROJECT_ROOT)
     return dotenv.get("QLIB_DATA_DIR")
 
 
@@ -499,14 +508,7 @@ def _factor_library_scope(path: str | Path, raw: Optional[Dict[str, Any]] = None
             )
         else:
             market = "sp500"
-    labels = {
-        "sp500": "S&P 500",
-        "csi300": "沪深300",
-        "csi500": "中证500",
-        "sme_composite": "中小综指",
-        "binance_usdm": "Binance USDT 永续",
-    }
-    return {"marketMode": market_mode, "market": market, "label": labels.get(market, market)}
+    return {"marketMode": market_mode, "market": market, "label": MARKET_LABELS.get(market, market)}
 
 
 def _build_total_factor_library(
@@ -944,7 +946,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
         elif req.marketMode == "cn" or req.dataSource == "cn_duckdb":
             market_mode, market = "cn", req.market
         else:
-            market_mode, market = "us", "sp500"
+            market_mode, market = "us", us_market(req.market)
         # Enforce unique, market-scoped library names. A custom suffix remains
         # visible but is always prefixed with e.g. cn_csi300 or us_sp500.
         requested_suffix = req.librarySuffix or experiment_id
@@ -1013,15 +1015,17 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
                 raise RuntimeError(f"A股股票池尚未构建：{market}")
             env["QLIB_DATA_DIR"] = cn_qlib
             env["QLIB_REGION"] = "cn"
-        elif req.dataSource == "wrds":
-            wrds_qlib = dotenv.get(
-                "WRDS_QLIB_DATA_DIR",
-                str(PROJECT_ROOT / "data" / "qlib" / "wrds_sp500"),
-            )
+        elif req.dataSource == "wrds" or is_crsp_all(market):
+            wrds_qlib = wrds_qlib_dir(market, dotenv, PROJECT_ROOT)
+            store_name = "CRSP all-market" if is_crsp_all(market) else "WRDS S&P 500"
             if not Path(wrds_qlib).joinpath("calendars", "day.txt").exists():
                 raise RuntimeError(
-                    "WRDS Qlib data has not been built yet. Configure WRDS_ROOT and build the WRDS S&P 500 dataset first."
+                    f"WRDS Qlib data not found at {wrds_qlib}. Build the {store_name} dataset first, "
+                    "or mount the disk image / drive that holds it."
                 )
+            if not Path(wrds_qlib).joinpath("instruments", f"{market}.txt").exists():
+                raise RuntimeError(f"{store_name} store at {wrds_qlib} has no universe file {market}.txt; rebuild it.")
+            env["DATA_SOURCE"] = "wrds"
             env["QLIB_DATA_DIR"] = wrds_qlib
             env["QLIB_REGION"] = "us"
 
@@ -1515,6 +1519,7 @@ class DirectionCheckRequest(BaseModel):
     direction: str = Field(..., min_length=1, max_length=4000)
     marketMode: str = "us"
     dataSource: Optional[str] = None
+    market: Optional[str] = None
 
 
 DIRECTION_CHECK_TIMEOUT_SECONDS = 300
@@ -1537,7 +1542,7 @@ async def check_research_direction(req: DirectionCheckRequest):
     env.update(dotenv)
     _apply_llm_backend_env(env, dotenv)
     env["MARKET_MODE"] = market_mode
-    qlib_dir = _qlib_dir_for_market(market_mode, req.dataSource, dotenv)
+    qlib_dir = _qlib_dir_for_market(market_mode, req.dataSource, dotenv, req.market)
 
     with tempfile.TemporaryDirectory(prefix="direction_check_") as tmp:
         direction_file = Path(tmp) / "direction.txt"
@@ -1815,7 +1820,7 @@ def get_factors(
     offset: int = Query(0, ge=0),
     library: Optional[str] = Query(None, description="Specific library file name"),
     marketMode: str = Query("us", pattern="^(us|cn|crypto)$"),
-    market: str = Query("sp500", pattern="^(sp500|csi300|csi500|sme_composite|binance_usdm)$"),
+    market: str = Query("sp500", pattern=MARKET_PATTERN),
 ):
     """Get factors from the factor library JSON.
 
@@ -2245,9 +2250,8 @@ async def get_factor_split_evaluation(
         )
     else:
         evaluation_env["QLIB_REGION"] = "us"
-        evaluation_env["QLIB_DATA_DIR"] = evaluation_env.get(
-            "WRDS_QLIB_DATA_DIR", evaluation_env.get("QLIB_DATA_DIR", "")
-        )
+        if is_crsp_all(scope["market"]) or evaluation_env.get("WRDS_QLIB_DATA_DIR"):
+            evaluation_env["QLIB_DATA_DIR"] = wrds_qlib_dir(scope["market"], evaluation_env, PROJECT_ROOT)
 
     metadata = (library_payload or {}).get("metadata", {})
     factor_metadata = factor_info.get("metadata", {}) if isinstance(factor_info, dict) else {}
@@ -2582,7 +2586,7 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
         if req.portfolioOptimization and (market_mode != "us" or req.portfolioMode != "long_short"):
             raise ValueError("MAXSER-PR portfolio optimization currently requires US Long-Short mode")
         uses_kelly = req.factorSource in ("kelly_jkp", "kelly_llm")
-        if uses_kelly and market_mode != "us":
+        if uses_kelly and (market_mode != "us" or us_market(market) != "sp500"):
             raise ValueError("WRDS Kelly 153 only supports the US S&P 500 market")
         if market_mode == "crypto":
             source = "binance_futures"
@@ -2612,8 +2616,16 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
             exchange = effective_config["backtest"]["backtest"].setdefault("exchange_kwargs", {})
             exchange.update({"limit_threshold": 0.1, "trade_unit": 100})
         else:
-            provider = dotenv.get("WRDS_QLIB_DATA_DIR") if source == "wrds" else dotenv.get("QLIB_DATA_DIR")
-            effective_config.setdefault("data", {}).update({"region": "us", "market": "sp500"})
+            market = us_market(market)
+            if is_crsp_all(market):
+                source = "wrds"
+            provider = wrds_qlib_dir(market, dotenv, PROJECT_ROOT) if source == "wrds" else dotenv.get("QLIB_DATA_DIR")
+            if is_crsp_all(market) and not Path(provider, "instruments", f"{market}.txt").exists():
+                raise ValueError(
+                    f"CRSP all-market store not found at {provider} (no instruments/{market}.txt). "
+                    "Build it first, or mount the disk image / drive that holds it."
+                )
+            effective_config.setdefault("data", {}).update({"region": "us", "market": market})
             # Skip one session (trade at the close of t+1), like CN/crypto.
             effective_config.setdefault("dataset", {})["label"] = "Ref($ret_total, -2)"
         if provider:
@@ -2624,6 +2636,11 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
             # generic .env value (e.g. cn_data) silently overrides WRDS.
             env["QLIB_DATA_DIR"] = provider
             env["QLIB_PROVIDER_URI"] = provider
+        # The runner's market profile (industry fields, eligibility) reads
+        # MARKET_MODE/QLIB_MARKET. Without them a US backtest fell back to
+        # sp500 and asked the CRSP store for instruments/sp500.txt.
+        env["MARKET_MODE"] = market_mode
+        env["QLIB_MARKET"] = market
         date_prefix = "CRYPTO" if market_mode == "crypto" else ("CN" if market_mode == "cn" else "US")
 
         def market_date(key: str) -> Optional[str]:
@@ -3003,13 +3020,20 @@ async def get_wrds_status():
         from quantaalpha.data.ibes_adapter import default_ibes_root, inspect_ibes
         ibes_root = default_ibes_root(wrds_root, dotenv.get("IBES_ROOT"))
         catalog["ibes"] = await asyncio.to_thread(inspect_ibes, ibes_root)
-        qlib_dir = Path(dotenv.get("WRDS_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "wrds_sp500")))
-        catalog["qlib"] = {
-            "path": str(qlib_dir),
-            "built": (qlib_dir / "calendars" / "day.txt").exists(),
-            "manifest": json.loads((qlib_dir / "wrds_manifest.json").read_text())
-                if (qlib_dir / "wrds_manifest.json").exists() else None,
-        }
+        def store_status(qlib_dir: Path, universes: List[str]) -> Dict[str, Any]:
+            manifest_path = qlib_dir / "wrds_manifest.json"
+            return {
+                "path": str(qlib_dir),
+                "built": (qlib_dir / "calendars" / "day.txt").exists(),
+                "universes": {name: (qlib_dir / "instruments" / f"{name}.txt").exists() for name in universes},
+                "manifest": json.loads(manifest_path.read_text()) if manifest_path.exists() else None,
+            }
+
+        catalog["qlib"] = store_status(Path(wrds_qlib_dir("sp500", dotenv, PROJECT_ROOT)), ["sp500"])
+        catalog["crspAll"] = store_status(
+            Path(wrds_qlib_dir("crsp_all", dotenv, PROJECT_ROOT)),
+            ["crsp_all", "crsp_all_p5", "crsp_top3000"],
+        )
         return ApiResponse(success=True, data=catalog)
     except Exception as error:
         return ApiResponse(success=False, error=str(error))
@@ -3017,18 +3041,32 @@ async def get_wrds_status():
 
 async def _run_wrds_build(task_id: str, request: WrdsBuildRequest):
     from quantaalpha.data.wrds_adapter import build_sp500_qlib
+    from quantaalpha.data.crsp_universe import build_crsp_all_qlib
     task = tasks[task_id]
     try:
         dotenv = _load_dotenv_dict()
         wrds_root = dotenv.get("WRDS_ROOT", "/mnt/d/桌面文件/US stock research/wrds")
-        output = dotenv.get("WRDS_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "wrds_sp500"))
+        output = wrds_qlib_dir(request.store, dotenv, PROJECT_ROOT)
         from quantaalpha.data.ibes_adapter import default_ibes_root
         ibes_root = default_ibes_root(wrds_root, dotenv.get("IBES_ROOT"))
-        task["progress"]["message"] = "正在从 WRDS 流式构建历史 S&P 500 Qlib 数据..."
-        metadata = await asyncio.to_thread(
-            build_sp500_qlib, wrds_root, output, PROJECT_ROOT,
-            request.startDate, request.endDate, ibes_root=ibes_root,
-        )
+        if request.store == "crsp_all":
+            task["progress"]["message"] = "正在从 CRSP Daily Stock File 构建全市场 Qlib 数据（crsp_all / 价格≥$5 / 市值前3000）..."
+
+            def report(message: str) -> None:
+                task["progress"]["message"] = message
+                task["updatedAt"] = _now()
+
+            metadata = await asyncio.to_thread(
+                build_crsp_all_qlib, wrds_root, output, PROJECT_ROOT,
+                request.startDate, request.endDate, ibes_root=ibes_root, progress=report,
+                work_dir=dotenv.get("WRDS_BUILD_WORK_DIR") or None,
+            )
+        else:
+            task["progress"]["message"] = "正在从 WRDS 流式构建历史 S&P 500 Qlib 数据..."
+            metadata = await asyncio.to_thread(
+                build_sp500_qlib, wrds_root, output, PROJECT_ROOT,
+                request.startDate, request.endDate, ibes_root=ibes_root,
+            )
         task["status"] = "completed"
         task["progress"].update({"progress": 100, "phase": "completed", "message": "WRDS Qlib 数据构建完成"})
         task["result"] = metadata
@@ -3251,6 +3289,8 @@ async def _run_benchmark_models(task_id: str, req: BenchmarkRunRequest, market: 
     task = tasks[task_id]
     try:
         cmd = [sys.executable, "-m", "quantaalpha.backtest.dl_baselines", "--models", *req.models, "--market", market]
+        if market in US_MARKET_LABELS:
+            cmd += ["--provider", wrds_qlib_dir(market, _load_dotenv_dict(), PROJECT_ROOT)]
         env = os.environ.copy()
         env.update({k: v for k, v in _load_dotenv_dict().items() if k not in env})
         proc = await asyncio.create_subprocess_exec(

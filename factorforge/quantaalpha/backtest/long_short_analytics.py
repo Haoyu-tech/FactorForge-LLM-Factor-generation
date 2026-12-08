@@ -54,6 +54,28 @@ def _weights(group, quantile, minimum):
             result[f"group_{i}"] = pd.Series(1.0 / len(members), index=members)
     return result
 
+def _array_weights(scores, quantile, minimum):
+    """``_weights`` for one row of a dense score panel (NaN = not scored).
+
+    Returns ``{book: (column positions, weights)}``. Valid scores are sorted
+    with the same quicksort pandas' ``sort_values`` uses, in the same
+    instrument order, so ties resolve exactly as in ``_weights``.
+    """
+    columns = np.flatnonzero(~np.isnan(scores))
+    ordered = columns[scores[columns].argsort(kind="quicksort")]
+    n = min(max(minimum, int(np.ceil(len(ordered) * quantile))), len(ordered) // 2)
+    if n < 1:
+        return {}
+    low, high = ordered[:n], ordered[-n:]
+    long = np.full(n, 1.0 / n)
+    short = np.full(n, -1.0 / n)
+    result = {"long": (high, long), "short": (low, short),
+              "long_short": (np.concatenate([high, low]), np.concatenate([long * .5, short * .5]))}
+    for i, members in enumerate(np.array_split(ordered, 10), 1):
+        if len(members):
+            result[f"group_{i}"] = (members, np.full(len(members), 1.0 / len(members)))
+    return result
+
 def _summary(rows, rebalances, periods_per_year=252.0):
     if not rows:
         return {}
@@ -139,48 +161,81 @@ def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), 
     bad = [f for f in frequencies if f not in VALID_FREQUENCIES]
     if bad:
         raise ValueError(f"Unsupported evaluation frequencies: {bad}")
-    scores_by_date = {pd.Timestamp(d): g.droplevel("datetime").to_frame("score")
-                      for d, g in score.groupby(level="datetime", sort=True)}
-    returns_by_date = {pd.Timestamp(d): g.droplevel("datetime")
-                       for d, g in returns.groupby(level="datetime", sort=True)}
+
+    # Dense (date x instrument) panels. Columns are instruments in the same
+    # lexicographic order _series sorts them, so each day's scored names come
+    # out in the order the per-date pandas groups had; that keeps sort ties,
+    # decile splits and summation order identical to the per-date loop.
     # A P&L date needs at least one observed return. The last sessions of a
     # sample have signals but no realized label yet and are not P&L dates.
-    dates = pd.DatetimeIndex(sorted(returns_by_date))
-    signal_dates = pd.DatetimeIndex(sorted(set(scores_by_date) & set(returns_by_date)))
+    dates = pd.DatetimeIndex(returns.index.get_level_values("datetime").unique()).sort_values()
+    instruments = pd.Index(np.unique(np.concatenate([
+        score.index.get_level_values("instrument").to_numpy(dtype=object).astype(str),
+        returns.index.get_level_values("instrument").to_numpy(dtype=object).astype(str),
+    ])))
+    ret_panel = np.full((len(dates), len(instruments)), np.nan)
+    ret_panel[dates.get_indexer(returns.index.get_level_values("datetime")),
+              instruments.get_indexer(returns.index.get_level_values("instrument"))] = returns.to_numpy(dtype=float)
+    # Scores keep their own dtype so ties sort exactly as before.
+    score_values = score.to_numpy()
+    score_panel = np.full((len(dates), len(instruments)), np.nan, dtype=np.result_type(score_values.dtype, np.float32))
+    row = dates.get_indexer(score.index.get_level_values("datetime"))
+    keep = row >= 0
+    score_panel[row[keep], instruments.get_indexer(score.index.get_level_values("instrument")[keep])] = score_values[keep]
+    has_score = np.zeros(len(dates), dtype=bool)
+    has_score[np.unique(row[keep])] = True
+    signal_dates = dates[has_score]
+
     names = ["long", "short", "long_short", *[f"group_{i}" for i in range(1, 11)]]
     ppy = float(periods_per_year) if periods_per_year else default_periods_per_year()
     output = {}
     for frequency in frequencies:
         rebalance_dates = _rebalance_dates(signal_dates, frequency)
-        current = {n: pd.Series(dtype=float) for n in names}
+        rebalance_rows = np.zeros(len(dates), dtype=bool)
+        if rebalance_dates:
+            rebalance_rows[dates.get_indexer(pd.DatetimeIndex(sorted(rebalance_dates)))] = True
+        # Each book is (instrument column positions, weights) in holding order.
+        empty = (np.empty(0, dtype=np.intp), np.empty(0, dtype=float))
+        current = {n: empty for n in names}
         records = {n: [] for n in names}
+        scratch = np.zeros(len(instruments))
         count = 0
-        for date in dates:
+        for t, date in enumerate(dates):
             target = {}
-            if date in rebalance_dates and date in scores_by_date:
-                target = _weights(scores_by_date[date], quantile, min_positions)
+            if rebalance_rows[t]:
+                target = _array_weights(score_panel[t], quantile, min_positions)
                 if target:
                     count += 1
-            day = returns_by_date.get(date)
+            day = ret_panel[t]
             for name in names:
                 turnover, rebalanced = 0.0, name in target
                 if rebalanced:
-                    turnover = float(target[name].subtract(current[name], fill_value=0).abs().sum())
+                    cols, w = current[name]
+                    new_cols, new_w = target[name]
+                    scratch[new_cols] += new_w
+                    scratch[cols] -= w
+                    turnover = float(np.abs(scratch).sum())
+                    scratch[new_cols] = 0.0
+                    scratch[cols] = 0.0
                     current[name] = target[name]
-                weight = current[name]
-                if weight.empty:
+                cols, weight = current[name]
+                if not len(cols):
                     continue
-                r, missing = held_returns(weight, day, missing_return)
+                r = day[cols]
+                missing_mask = np.isnan(r)
+                missing = float(np.abs(weight[missing_mask]).sum())
+                r = np.where(missing_mask, float(missing_return), r)
                 gross = float((weight * r).sum())
                 cost = turnover * transaction_cost
-                exposure = float(weight.abs().sum())
-                borrow = short_borrow_rate / ppy * float(weight[weight < 0].abs().sum())
+                exposure = float(np.abs(weight).sum())
+                borrow = short_borrow_rate / ppy * float(np.abs(weight[weight < 0]).sum())
                 records[name].append({"date": date, "gross_return": gross,
                     "net_return": gross - cost - borrow, "turnover": turnover,
                     "transaction_cost": cost, "borrow_cost": borrow,
-                    "positions": len(weight), "is_rebalance": rebalanced,
+                    "positions": len(cols), "is_rebalance": rebalanced,
                     "missing_return_exposure": missing / exposure if exposure > 0 else 0.0})
-                current[name] = drift_weights(weight, r, gross)
+                nav = 1.0 + gross
+                current[name] = (cols, weight * (1.0 + r) / nav) if np.isfinite(nav) and nav > 1e-9 else empty
         portfolios = {n: _summary(records[n], count, ppy) for n in ("long", "short", "long_short") if records[n]}
         deciles = {n: _summary(records[n], count, ppy) for n in (f"group_{i}" for i in range(1, 11)) if records[n]}
         dr = pd.Series({int(n.split("_")[1]): v["annualized_net_return"] for n, v in deciles.items()})

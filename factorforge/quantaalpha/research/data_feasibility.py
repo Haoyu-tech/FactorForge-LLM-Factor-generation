@@ -31,7 +31,7 @@ from quantaalpha.research.source_registry import (
 )
 
 MARKET_NAMES = {
-    "us": "US equities (historical S&P 500 members, CRSP prices and point-in-time Compustat quarterly data)",
+    "us": "US equities (S&P 500 or CRSP all-common-stock universes, CRSP prices and point-in-time Compustat quarterly data)",
     "cn": "China A shares (local DuckDB daily data, Tushare-style fields)",
     "crypto": "Binance USD-M USDT perpetual futures (daily bars and funding)",
 }

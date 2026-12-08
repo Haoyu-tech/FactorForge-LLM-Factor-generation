@@ -63,9 +63,13 @@ class QlibAlphaAgentScenario(QlibFactorScenario):
             train = f"{os.environ.get('TRAIN_START_DATE', '1925-12-31')} to {os.environ.get('TRAIN_END_DATE', '1999-12-31')}"
             valid = f"{os.environ.get('VALID_START_DATE', '2000-01-03')} to {os.environ.get('VALID_END_DATE', '2009-12-31')}"
             test = f"{os.environ.get('TEST_START_DATE', '2010-01-04')} to {os.environ.get('TEST_END_DATE', '2025-12-31')}"
+            from quantaalpha.market.universes import (
+                US_MARKET_LABELS, US_UNIVERSE_DESCRIPTIONS, us_market,
+            )
+            universe = us_market(os.environ.get("QLIB_MARKET"))
             self._background += (
-                "\nMarket: US equities with historical S&P 500 membership. Use US market assumptions, "
-                "PERMNO security identity, and never backfill current constituents into history."
+                f"\nMarket: {US_UNIVERSE_DESCRIPTIONS[universe]} Use US market assumptions "
+                "and PERMNO security identity."
             )
             if source == "wrds":
                 from quantaalpha.data.wrds_adapter import (
@@ -79,8 +83,8 @@ class QlibAlphaAgentScenario(QlibFactorScenario):
                 timing_fields = ", ".join(f"${name}" for name in FUNDAMENTAL_TIMING_FIELDS)
                 industry_fields = ", ".join(f"${name}" for name in INDUSTRY_FIELDS)
                 self._background += (
-                    "\nPrimary source is the configured WRDS folder. Daily CRSP price/volume data uses "
-                    "historical MbrStartDt/MbrEndDt membership. Point-in-time Compustat raw quarterly fields: "
+                    "\nPrimary source is the configured WRDS folder. Daily CRSP price/volume data follows "
+                    "the universe above. Point-in-time Compustat raw quarterly fields: "
                     + raw_fields + ". Derived growth, profitability, margins and balance-sheet composition fields: "
                     + derived_fields + ". Timing fields: " + timing_fields
                     + ". GICS fields: " + industry_fields + ". Values become available on rdq "
@@ -98,7 +102,7 @@ class QlibAlphaAgentScenario(QlibFactorScenario):
                         + ". There is no consensus EPS forecast or EPS revision field."
                     )
             experiment_context = (
-                f"S&P 500; data source {source}; train {train}, validation {valid}, test {test}. "
+                f"{US_MARKET_LABELS[universe]}; data source {source}; train {train}, validation {valid}, test {test}. "
                 "During factor mining, use validation statistics for every proposal, feedback, and evolution decision. "
                 "The test segment is held out and is only reported by the independent final backtest after factors are frozen. "
                 "Benchmark ^GSPC; 5 bps each side. Evaluate Long, Short, Long-Short, decile monotonicity, "

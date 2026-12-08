@@ -92,6 +92,34 @@ def test_detail_lists_round_scores_in_completion_order(tmp_path):
     assert [(s["roundIdx"], s["decision"], s["rankIc"]) for s in scores] == [(0, False, 0.01), (1, True, 0.02)]
 
 
+def test_round_scores_carry_portfolio_metrics_and_the_llm_verdict(tmp_path):
+    run = tmp_path / "log" / "exp_20261201_090000"
+    evaluation = ("The hypothesis is only partially supported.  The flow leg carries the signal. "
+                  + "Details follow. " * 40)
+    _pool(run, [_round("a", "2026-12-01T09:10:00", True, 53.8, 0.0078,
+                       feedback_details={"decision": True, "hypothesis_evaluation": evaluation})])
+    pool = json.loads((run / "trajectory_pool.json").read_text())
+    pool["trajectories"]["a"]["backtest_metrics"].update(
+        {"annualized_return": 0.0196, "max_drawdown": -0.0725})
+    (run / "trajectory_pool.json").write_text(json.dumps(pool))
+
+    (score,) = summarize_run(run, tmp_path / "factorlib", detail=True)["scores"]
+
+    assert (score["annualizedReturn"], score["sharpe"], score["maxDrawdown"]) == (0.0196, 0.5, -0.0725)
+    # Whole opening sentences, whitespace collapsed, stopping once past half the cap.
+    assert score["verdict"] == (
+        "The hypothesis is only partially supported. The flow leg carries the signal."
+        + " Details follow." * 4)
+
+
+def test_verdict_is_capped_when_the_first_sentence_is_long():
+    from quantaalpha.utils.run_history import VERDICT_MAX_CHARS, _verdict
+    long_sentence = "word " * 200
+    out = _verdict(long_sentence)
+    assert len(out) == VERDICT_MAX_CHARS and out.endswith("…")
+    assert _verdict("") == ""
+
+
 def test_empty_folder_has_no_results(tmp_path):
     run = tmp_path / "log" / "exp_20261203_000000"
     run.mkdir(parents=True)
