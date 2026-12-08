@@ -184,8 +184,8 @@ factor_feedback_generation:
 
     {{ scenario }}
 
-    You will receive a hypothesis, multiple tasks with their factors, their results, and the SOTA result. 
-    Your feedback should specify whether the current result supports or refutes the hypothesis, compare it with previous SOTA (State of the Art) results, and suggest improvements or new directions.
+    You will receive a hypothesis, multiple tasks with their factors and their results. Mutation and crossover rounds also include a parent baseline: the best factor of the parent strategy this round was derived from, which this round has to beat. Original exploration rounds have no baseline.
+    Your feedback should specify whether the current result supports or refutes the hypothesis, compare it with the parent baseline when one is given, and suggest improvements or new directions.
     Please understand the following operation logic and then make your feedback that is suitable for the scenario:
       1. Logic Explanation:
           - Each hypothesis represents a theoretical framework that can be refined through multiple iterations
@@ -278,28 +278,35 @@ factor_feedback_generation:
     {% endfor %}
     Combined Results: 
     {{ combined_result }}
+
+    {% if baseline_comparison %}
+    Parent baseline (this round's best factor by evolution score vs. the parent's best factor, same validation split):
+    {{ baseline_comparison }}
+    {% else %}
+    Parent baseline: none. This round has no earlier result to compare against, so judge it on its own merits.
+    {% endif %}
     
     Return one entry in `Factor Explanations` for every implemented factor, using its exact factor_name as the key. Each explanation must cite that factor's own statistics and must not attribute another candidate's results to it.
 
     Analyze the combined result in the context of its ability to:
     1. Support or refute the hypothesis.
-    2. Show improvement or deterioration compared to the SOTA experiment.
+    2. Show improvement or deterioration compared to the parent baseline, when one is given.
 
     Evaluation Metrics Explanations:
     Below are the financial meanings of each metric, which should be used to judge the results:
 
-    - 1day.excess_return_without_cost.max_drawdown: Measures the maximum loss from a peak to a trough without considering transaction costs. (the smaller the better)
-    - 1day.excess_return_without_cost.information_ratio: Evaluates the excess return per unit of risk without considering transaction costs. (the bigger the better)
-    - 1day.excess_return_without_cost.annualized_return: Annualized return without considering transaction costs. (the bigger the better)
+    - <frequency>.long_short.annualized_net_return: Annualized long-short portfolio return after turnover, transaction and borrow costs. (the bigger the better)
+    - <frequency>.long_short.sharpe_ratio: Annualized Sharpe ratio of the net long-short portfolio. (the bigger the better)
+    - <frequency>.long_short.max_drawdown: Largest peak-to-trough loss of the net long-short portfolio, as a negative number. (closer to zero is better)
     - IC: Measures the correlation between predicted returns (\hat{y}) and actual returns (y), using Pearson correlation. (the bigger the better)
 
     When judging the results:
-      1. **Recommendation for Replacement:**
-        - If the new factor shows a significant improvement in the annualized return without transaction costs, recommend it to replace the current best result.
-        - If the annualized return and any other single metric are better than SOTA, recommend the replacement.
-        - Minor variations in other metrics are acceptable as long as the annualized return improves.
+      1. **Recommendation for Replacement ("Replace Best Result"):**
+        - With a parent baseline: answer "yes" only if this round's best factor beats the parent's best factor on long-short annualized net return (after costs) without a materially worse Sharpe ratio or maximum drawdown, or matches it with clearly better decile monotonicity, FF5+Momentum alpha, or a simpler expression. Otherwise answer "no", even if the result looks acceptable in isolation.
+        - Without a parent baseline: answer "yes" only if the best factor is worth building on by itself: positive long-short net return after costs, a broadly monotonic decile pattern, and no complexity warnings.
+        - All portfolio returns are net of turnover, transaction and borrow costs.
         - **However, if a factor has complexity warnings, be cautious about recommending replacement even if metrics are good, as it may overfit and fail on future data.**
-      
+
       2. **Complexity Considerations:**
         - If complexity feedback is provided for a factor, this is a critical issue that must be addressed.
         - Factors flagged for excessive complexity should be simplified in the next iteration, even if current metrics appear good.
@@ -463,10 +470,10 @@ hypothesis2experiment:
 
 expression_duplication: |-
   - Proposed Expression: {{ prev_expression }}
-  {% if duplicated_subtree_size > duplication_threshold %}
-  - Novelty Check Failed: Duplicated subtree size ({{ duplicated_subtree_size }}) exceeds threshold ({{ duplication_threshold }})
+  {% if duplicate_reason %}
+  - Novelty Check Failed: {{ duplicate_reason }}
   - Duplicated Sub-expression: {{ duplicated_subtree }}
-    {% if matched_alpha %}Matched with: {{ matched_alpha }}{% endif %}
+    - Propose a factor that measures something the existing one does not; changing windows, constants or wrapping it in RANK/ZSCORE does not count.
   {% endif %}
   {% if free_args_ratio >= 0.5 %}
   - Parsimony Check Failed: Free arguments ratio ({{ "%.2f"|format(free_args_ratio * 100) }}%) >= 50%

@@ -64,6 +64,7 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
         direction_id: int = 0,
         round_idx: int = 0,
         quality_gate_config: dict = None,
+        baseline: dict = None,
     ):
         with logger.tag("init"):
             self.use_local = use_local
@@ -77,6 +78,8 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
             self.parent_trajectory_ids = parent_trajectory_ids or []
             self.direction_id = direction_id
             self.round_idx = round_idx  # 0=original, 1=mutation, 2=crossover, ...
+            # Best factor of the best parent; the feedback step compares against it.
+            self.baseline = baseline
 
             # Quality gate config
             self.quality_gate_config = quality_gate_config or {}
@@ -116,6 +119,11 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
             )
             # Preserve the user's/planner's direction for deterministic expression checks.
             self.factor_constructor.research_direction = effective_direction or ""
+            # Which rounds reject unequal fixed-weight blends: off | crossover | all.
+            self.factor_constructor.evolution_phase = evolution_phase
+            self.factor_constructor.weighted_blend_check = str(
+                self.quality_gate_config.get("weighted_blend_check", "crossover")
+            ).lower()
             logger.log_object(self.factor_constructor, tag="experiment generation")
 
             self.coder: Developer = import_class(PROP_SETTING.coder)(scen)
@@ -235,7 +243,11 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
     @measure_time
     @stop_event_check
     def feedback(self, prev_out: dict[str, Any]):
-        feedback = self.summarizer.generate_feedback(prev_out["factor_backtest"], prev_out["factor_propose"], self.trace)
+        baseline = getattr(self, "baseline", None)
+        feedback = self.summarizer.generate_feedback(
+            prev_out["factor_backtest"], prev_out["factor_propose"], self.trace,
+            **({"baseline": baseline} if baseline else {}),
+        )
         with logger.tag("ef"):  # evaluate and feedback
             logger.log_object(feedback, tag="feedback")
         self.trace.hist.append((prev_out["factor_propose"], prev_out["factor_backtest"], feedback))

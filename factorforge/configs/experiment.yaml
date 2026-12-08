@@ -55,6 +55,13 @@ evolution:
   # Enable mutation phase; when false, skip mutation rounds (original and crossover only)
   mutation_enabled: true
 
+  # How mutation treats its parent:
+  #   refine: keep the parent's mechanism and fix the main weakness its evaluation named
+  #   orthogonal: explore a hypothesis unrelated to the parent
+  #   adaptive: refine parents scoring at or above the pool's median evolution score,
+  #             explore away from the rest
+  mutation_mode: adaptive
+
   # Enable crossover phase; when false, skip crossover rounds (original and mutation only)
   crossover_enabled: true
 
@@ -98,8 +105,14 @@ evolution:
   elite_size: 2
   elite_max_parent_rounds: 3
 
-  # Fresh start: true=each experiment starts with empty trajectory pool; false=load existing if available
+  # Fresh start: true=ignore an existing trajectory_pool.json in the run's own log folder.
+  # The pool file is per run, so this only matters when a run folder is resumed.
   fresh_start: true
+
+  # Best trajectories of earlier runs offered as crossover elites (0 disables). Only runs
+  # on the same market, universe and validation window, started after the qlib data store
+  # was last rebuilt, are eligible; seeds are never mutated or counted as this run's rounds.
+  seed_from_previous_runs: 4
 
   # Cleanup on finish: true=delete trajectory pool file after experiment; false=keep for analysis
   cleanup_on_finish: false
@@ -116,8 +129,16 @@ quality_gate:
   # Complexity check: symbol length, base features count, free args ratio
   complexity_enabled: true
 
-  # Redundancy check: AST-based subtree matching against factor zoo
+  # Redundancy check: a new factor is rejected when it differs from a known factor only in
+  # numbers or an outer RANK/ZSCORE, or when most of it (FACTOR_CoSTEER_DUPLICATION_SHARE_THRESHOLD,
+  # default 0.9 of its nodes) is copied from one. Known factors are every factor in this
+  # market's libraries plus earlier rounds of the run (see quantaalpha/factors/regulator/zoo.py),
+  # unless FACTOR_CoSTEER_FACTOR_ZOO_PATH points at a zoo CSV.
   redundancy_enabled: true
+
+  # Reject factors that add signals with unequal hand-picked weights (e.g. 0.6*A + 0.4*B):
+  # off | crossover | all
+  weighted_blend_check: crossover
 
   # Strict consistency: true=any inconsistency rejects factor; false=only major/critical
   consistency_strict_mode: false
@@ -140,11 +161,12 @@ factor:
     base_features_threshold: 5
     free_args_ratio_threshold: 0.5
 
-  # Uniqueness/duplication checking against factor zoo
+  # Not read by the pipeline. Duplication is controlled by quality_gate.redundancy_enabled and the
+  # FACTOR_CoSTEER_DUPLICATION_THRESHOLD / _DUPLICATION_SHARE_THRESHOLD / _FACTOR_ZOO_PATH settings.
   duplication:
     enabled: true
     threshold: 5
-    factor_zoo_path: null  # Use default when null
+    factor_zoo_path: null
 
 
 # ============================================================

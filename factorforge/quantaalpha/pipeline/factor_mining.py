@@ -3,7 +3,7 @@ Factor workflow with session control and evolution support.
 
 Supports three round phases:
 - Original: Initial exploration in each direction
-- Mutation: Orthogonal exploration from parent trajectories
+- Mutation: Refine or explore away from one parent trajectory
 - Crossover: Hybrid strategies from multiple parents
 
 Supports parallel execution within each phase when enabled.
@@ -26,7 +26,7 @@ from quantaalpha.pipeline.planning import generate_parallel_directions
 from quantaalpha.pipeline.planning import load_run_config
 from quantaalpha.pipeline.loop import AlphaAgentLoop
 from quantaalpha.pipeline.evolution import (
-    EvolutionController, 
+    EvolutionController,
     EvolutionConfig,
     StrategyTrajectory,
     RoundPhase,
@@ -112,6 +112,25 @@ def _run_branch(
     model_loop.run(step_n=step_n, stop_event=None)
 
 
+def _planning_direction(task: dict[str, Any], directions: list[str]) -> str | None:
+    """The planning direction text a task explores.
+
+    A task's direction_id is only its slot within the round; mutation and
+    crossover number their tasks 0, 1, ... So an original round uses its own
+    direction, and a mutation uses the direction(s) its parent descends from
+    (task["planning_direction_ids"]). Crossover combines parents through its
+    guidance suffix and gets no planning direction.
+    """
+    phase = task["phase"]
+    if phase == RoundPhase.CROSSOVER:
+        return None
+    ids = task.get("planning_direction_ids")
+    if ids is None:  # tasks built before lineage was recorded
+        ids = [task["direction_id"]] if phase == RoundPhase.ORIGINAL else []
+    texts = [directions[i] for i in ids if 0 <= i < len(directions) and directions[i]]
+    return "\n\n".join(texts) if texts else None
+
+
 def _run_evolution_task(
     task: dict[str, Any],
     directions: list[str],
@@ -143,17 +162,12 @@ def _run_evolution_task(
     strategy_suffix = task.get("strategy_suffix", "")
     round_idx = task["round_idx"]
     parent_trajectories = task.get("parent_trajectories", [])
-    
-    # Resolve direction by phase
-    if phase == RoundPhase.ORIGINAL:
-        direction = directions[direction_id] if direction_id < len(directions) else None
-    elif phase == RoundPhase.MUTATION:
-        direction = directions[direction_id] if direction_id < len(directions) else None
-    else:  # CROSSOVER
-        direction = None
+
+    direction = _planning_direction(task, directions)
 
     trajectory_id = StrategyTrajectory.generate_id(direction_id, round_idx, phase)
-    parent_ids = [p.trajectory_id for p in parent_trajectories]
+    # Parallel workers get ids only (_serialize_task_for_parallel drops the objects).
+    parent_ids = list(task.get("parent_trajectory_ids") or [p.trajectory_id for p in parent_trajectories])
 
     if log_root:
         branch_name = f"{phase.value}_{round_idx:02d}_{direction_id:02d}"
@@ -176,15 +190,16 @@ def _run_evolution_task(
         direction_id=direction_id,
         round_idx=round_idx,
         quality_gate_config=quality_gate_cfg or {},
+        baseline=task.get("baseline"),
     )
     model_loop.user_initial_direction = user_direction
-    
+
     # Run one small loop (5 steps)
     model_loop.run(step_n=step_n, stop_event=stop_event)
 
     traj_data = model_loop._get_trajectory_data()
     traj_data["task"] = task
-    
+
     return traj_data
 
 
@@ -197,6 +212,7 @@ def _parallel_task_worker(
     log_root: str,
     result_queue: Queue,
     task_idx: int,
+    quality_gate_cfg: dict[str, Any] | None = None,
 ):
     """
     Worker for parallel evolution tasks. Runs one evolution task in a separate process and puts result in queue.
@@ -217,6 +233,7 @@ def _parallel_task_worker(
             user_direction=user_direction,
             log_root=log_root,
             stop_event=None,
+            quality_gate_cfg=quality_gate_cfg,
         )
         result_queue.put({
             "success": True,
@@ -238,11 +255,11 @@ def _parallel_task_worker(
 def _serialize_task_for_parallel(task: dict[str, Any]) -> dict[str, Any]:
     """Serialize task for use in child process (parent_trajectories are complex objects)."""
     serialized = task.copy()
-    
+
     # RoundPhase -> string
     if "phase" in serialized and isinstance(serialized["phase"], RoundPhase):
         serialized["phase"] = serialized["phase"]
-    
+
     # Convert parent_trajectories to serializable info
     if "parent_trajectories" in serialized:
         serialized["parent_trajectory_ids"] = [
@@ -250,7 +267,7 @@ def _serialize_task_for_parallel(task: dict[str, Any]) -> dict[str, Any]:
         ]
         # Child process does not need full trajectory objects; strategy_suffix has required info
         serialized["parent_trajectories"] = []
-    
+
     return serialized
 
 
@@ -261,6 +278,7 @@ def _run_tasks_parallel(
     use_local: bool,
     user_direction: str | None,
     log_root: str,
+    quality_gate_cfg: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Run multiple evolution tasks in parallel.
@@ -268,15 +286,15 @@ def _run_tasks_parallel(
     """
     if not tasks:
         return []
-    
+
     result_queue = Queue()
     processes = []
-    
+
     logger.info(f"Starting {len(tasks)} parallel evolution tasks")
 
     for idx, task in enumerate(tasks):
         serialized_task = _serialize_task_for_parallel(task)
-        
+
         p = Process(
             target=_parallel_task_worker,
             args=(
@@ -288,6 +306,7 @@ def _run_tasks_parallel(
                 log_root,
                 result_queue,
                 idx,
+                quality_gate_cfg,
             ),
         )
         p.start()
@@ -311,8 +330,38 @@ def _run_tasks_parallel(
         p.join()
 
     logger.info(f"Parallel tasks done: {len(results)}/{len(tasks)} succeeded")
-    
+
     return results
+
+
+def _prepare_factor_zoo(log_root: Path, factorlib_dir: Path, quality_gate_cfg: dict[str, Any]) -> Path | None:
+    """Give the novelty check the market's known factors unless a zoo is configured."""
+    from quantaalpha.factors.coder.config import FACTOR_COSTEER_SETTINGS
+    if not quality_gate_cfg.get("redundancy_enabled", True):
+        return None
+    if FACTOR_COSTEER_SETTINGS.factor_zoo_path:
+        logger.info(f"Factor zoo: using configured {FACTOR_COSTEER_SETTINGS.factor_zoo_path}")
+        return None
+    from quantaalpha.factors.regulator import zoo
+    try:
+        path = zoo.build_run_zoo(log_root, factorlib_dir)
+    except OSError as error:
+        logger.warning(f"Factor zoo: could not be built, novelty check stays off: {error}")
+        return None
+    zoo.activate(path)
+    return path
+
+
+def _add_to_zoo(zoo_path: Path | None, trajectory: StrategyTrajectory) -> None:
+    if zoo_path is None:
+        return
+    from quantaalpha.factors.regulator import zoo
+    try:
+        added = zoo.append_factors(zoo_path, trajectory.factors)
+        if added:
+            logger.info(f"Factor zoo: added {added} factor(s) from {trajectory.trajectory_id}")
+    except OSError as error:
+        logger.warning(f"Factor zoo: could not add {trajectory.trajectory_id}'s factors: {error}")
 
 
 def run_evolution_loop(
@@ -339,7 +388,7 @@ def run_evolution_loop(
     crossover_n = int(evolution_cfg.get("crossover_n", 3))
     steps_per_loop = int(exec_cfg.get("steps_per_loop", 5))
     use_local = bool(exec_cfg.get("use_local", True))
-    
+
     mutation_enabled = bool(evolution_cfg.get("mutation_enabled", True))
     crossover_enabled = bool(evolution_cfg.get("crossover_enabled", True))
     parent_selection_strategy = str(evolution_cfg.get("parent_selection_strategy", "best"))
@@ -350,12 +399,14 @@ def run_evolution_loop(
     parallel_enabled = bool(evolution_cfg.get("parallel_enabled", False))
     fresh_start = bool(evolution_cfg.get("fresh_start", True))
     cleanup_on_finish = bool(evolution_cfg.get("cleanup_on_finish", False))
+    mutation_mode = str(evolution_cfg.get("mutation_mode", "adaptive")).lower()
+    seed_count = int(evolution_cfg.get("seed_from_previous_runs", 0) or 0)
 
     # Generate initial directions
     planning_enabled = bool(planning_cfg.get("enabled", False))
     prompt_file = planning_cfg.get("prompt_file") or "planning_prompts.yaml"
     prompt_path = Path(__file__).parent / "prompts" / str(prompt_file)
-    
+
     if planning_enabled and initial_direction:
         directions = generate_parallel_directions(
             initial_direction=initial_direction,
@@ -381,7 +432,7 @@ def run_evolution_loop(
 
     pool_save_path = Path(log_root) / "trajectory_pool.json"
     mutation_prompt_path = Path(__file__).parent / "prompts" / "evolution_prompts.yaml"
-    
+
     logger.info(f"Trajectory pool path: {pool_save_path} (fresh_start={fresh_start})")
 
     config = EvolutionConfig(
@@ -402,9 +453,26 @@ def run_evolution_loop(
         mutation_prompt_path=str(mutation_prompt_path) if mutation_prompt_path.exists() else None,
         crossover_prompt_path=str(mutation_prompt_path) if mutation_prompt_path.exists() else None,
         fresh_start=fresh_start,
+        mutation_mode=mutation_mode,
+        seed_from_previous_runs=seed_count,
     )
 
     controller = EvolutionController(config)
+
+    project_root = Path(__file__).resolve().parents[2]
+    factorlib_dir = project_root / "data" / "factorlib"
+    zoo_path = _prepare_factor_zoo(Path(log_root), factorlib_dir, quality_gate_cfg)
+    if seed_count > 0:
+        from quantaalpha.pipeline.evolution.seeds import load_seed_trajectories
+        try:
+            controller.add_seed_trajectories(load_seed_trajectories(
+                log_dir=Path(log_root).parent,
+                factorlib_dir=factorlib_dir,
+                current_run=Path(log_root).name,
+                top_n=seed_count,
+            ))
+        except Exception as error:  # seeds are an aid; never block a run
+            logger.warning(f"Could not load seed trajectories from earlier runs: {error}")
 
     successful_trajectories = 0
     logger.info("="*60)
@@ -448,8 +516,9 @@ def run_evolution_loop(
                 use_local=use_local,
                 user_direction=initial_direction,
                 log_root=log_root,
+                quality_gate_cfg=quality_gate_cfg,
             )
-            
+
             completed_tasks = []
             for result in results:
                 if result["success"]:
@@ -462,6 +531,7 @@ def run_evolution_loop(
                         feedback=traj_data.get("feedback"),
                     )
                     controller.report_task_complete(task, trajectory)
+                    _add_to_zoo(zoo_path, trajectory)
                     completed_tasks.append(task)
                     successful_trajectories += 1
                     logger.info(
@@ -503,6 +573,7 @@ def run_evolution_loop(
                     feedback=traj_data.get("feedback"),
                 )
                 controller.report_task_complete(task, trajectory)
+                _add_to_zoo(zoo_path, trajectory)
                 successful_trajectories += 1
                 logger.info(
                     f"Task done: trajectory_id={trajectory.trajectory_id}, "
@@ -596,14 +667,14 @@ def main(path=None, step_n=100, direction=None, stop_event=None, config_path=Non
         if exec_cfg.get("use_local") is not None:
             use_local = bool(exec_cfg.get("use_local"))
         exec_cfg["use_local"] = use_local
-        
+
         logger.info(f"Use {'Local' if use_local else 'Docker container'} to execute factor backtest")
-        
+
         if use_evolution and path is None:
             logger.info("="*60)
             logger.info("Evolution mode: Original -> Mutation -> Crossover loop")
             logger.info("="*60)
-            
+
             run_evolution_loop(
                 initial_direction=direction,
                 evolution_cfg=evolution_cfg,
@@ -612,7 +683,7 @@ def main(path=None, step_n=100, direction=None, stop_event=None, config_path=Non
                 stop_event=stop_event,
                 quality_gate_cfg=quality_gate_cfg,
             )
-        
+
         elif path is None:
             planning_enabled = bool(planning_cfg.get("enabled", False))
             n_dirs = int(planning_cfg.get("num_directions", 1))

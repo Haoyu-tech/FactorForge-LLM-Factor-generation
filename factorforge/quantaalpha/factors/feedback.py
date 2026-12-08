@@ -88,8 +88,51 @@ def process_results(current_result, sota_result):
     return combined.to_string()
 
 
+def _fmt(value) -> str:
+    if value is None or (isinstance(value, float) and value != value):
+        return "n/a"
+    return f"{value:.6g}"
+
+
+def baseline_comparison(current_result, baseline: dict | None) -> str:
+    """This round's best factor next to the parent baseline it has to beat.
+
+    Mutation and crossover tasks carry the best factor of their best parent
+    (``EvolutionController._baseline``). The round is represented by its own
+    best factor by evolution score, the same rule the controller uses, so the
+    two columns describe like for like. Empty when there is no baseline.
+    """
+    if not baseline or not baseline.get("metrics"):
+        return ""
+    from quantaalpha.pipeline.evolution.scoring import best_factor
+
+    current = best_factor(current_result)
+    if current is None:
+        return ""
+    parent_metrics = baseline["metrics"]
+    names = [n for n in parent_metrics if n in current["metrics"]] or list(parent_metrics)
+    origin = f"{baseline.get('phase', '?')} round {baseline.get('round_idx', '?')}"
+    if baseline.get("seed_from"):
+        origin += f" of {baseline['seed_from']}"
+    rows = []
+    for name in names:
+        now, before = current["metrics"].get(name), parent_metrics.get(name)
+        change = now - before if isinstance(now, (int, float)) and isinstance(before, (int, float)) else None
+        rows.append((name, _fmt(now), _fmt(before), _fmt(change)))
+    header = ("metric", f"this round: {current['name']}", f"parent: {baseline.get('factor_name')} ({origin})", "change")
+    widths = [max(len(str(r[i])) for r in rows + [header]) for i in range(4)]
+    lines = ["  ".join(str(cell).ljust(widths[i]) for i, cell in enumerate(row)) for row in [header] + rows]
+    lines.append(
+        f"Evolution score (0-100): this round {_fmt(current['evolution_score'])}, "
+        f"parent {_fmt(baseline.get('evolution_score'))}."
+    )
+    return "\n".join(lines)
+
+
 class QlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Feedback):
-    def generate_feedback(self, exp: Experiment, hypothesis: Hypothesis, trace: Trace) -> HypothesisFeedback:
+    def generate_feedback(
+        self, exp: Experiment, hypothesis: Hypothesis, trace: Trace, baseline: dict | None = None,
+    ) -> HypothesisFeedback:
         """
         Generate feedback for the given experiment and hypothesis.
 
@@ -128,6 +171,7 @@ class QlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Feedback):
                 hypothesis_text=hypothesis_text,
                 task_details=tasks_factors,
                 combined_result=combined_result,
+                baseline_comparison=baseline_comparison(current_result, baseline),
             )
         )
 
@@ -168,7 +212,9 @@ class QlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Feedback):
 
 qa_feedback_prompts = Prompts(file_path=Path(__file__).parent / "prompts" / "prompts.yaml")
 class AlphaAgentQlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Feedback):
-    def generate_feedback(self, exp: Experiment, hypothesis: Hypothesis, trace: Trace) -> HypothesisFeedback:
+    def generate_feedback(
+        self, exp: Experiment, hypothesis: Hypothesis, trace: Trace, baseline: dict | None = None,
+    ) -> HypothesisFeedback:
         """
         Generate feedback for the given experiment and hypothesis.
 
@@ -244,6 +290,7 @@ class AlphaAgentQlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Fee
                 hypothesis_text=hypothesis_text,
                 task_details=tasks_factors,
                 combined_result=combined_result,
+                baseline_comparison=baseline_comparison(current_result, baseline),
             )
         )
 

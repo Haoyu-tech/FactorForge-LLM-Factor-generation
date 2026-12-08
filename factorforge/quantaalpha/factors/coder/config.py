@@ -26,13 +26,18 @@ class FactorCoSTEERSettings(CoSTEERSettings):
     """Path to the Python binary"""
     
     factor_zoo_path: Optional[str] = None
-    """Path to the CSV file containing the factor zoo database (e.g., Alpha101 factors).
-    If None, only free arguments ratio and unique variables ratio checks will be performed.
-    Novelty check (duplication detection) requires a factor zoo file."""
+    """Path to a CSV (factor_name, factor_expression) of known factors for the novelty check.
+    When None, a mining run builds one from the market's factor libraries and points this
+    setting at it (quantaalpha.factors.regulator.zoo)."""
     
     duplication_threshold: int = 8
-    """Threshold for duplication detection. If duplicated subtree size exceeds this value, 
-    the factor will be rejected."""
+    """Smallest shared subtree (in AST nodes) that can make a candidate a duplicate."""
+
+    duplication_share_threshold: float = 0.9
+    """A candidate is a duplicate when a subtree larger than duplication_threshold that
+    covers at least this share of its own nodes appears in a zoo factor, or when it
+    differs from a zoo factor only in numbers or an outer RANK/ZSCORE. Mining runs fill
+    the zoo from the market's factor libraries when factor_zoo_path is None."""
 
     symbol_length_threshold: int = 300
     """Maximum allowed symbol length (SL) for factor expressions. 

@@ -5,6 +5,7 @@ from typing import List, Tuple
 from jinja2 import Environment, StrictUndefined
 
 from quantaalpha.factors.coder.factor import FactorExperiment, FactorTask
+from quantaalpha.factors.regulator.blend import fixed_weight_blends
 from quantaalpha.components.proposal import FactorHypothesis2Experiment, FactorHypothesisGen
 from quantaalpha.core.prompts import Prompts
 from quantaalpha.core.proposal import Hypothesis, Scenario, Trace
@@ -376,7 +377,8 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
         from quantaalpha.factors.coder.config import FACTOR_COSTEER_SETTINGS
         self.factor_regulator = FactorRegulator(
             factor_zoo_path=FACTOR_COSTEER_SETTINGS.factor_zoo_path,
-            duplication_threshold=FACTOR_COSTEER_SETTINGS.duplication_threshold
+            duplication_threshold=FACTOR_COSTEER_SETTINGS.duplication_threshold,
+            duplication_share_threshold=FACTOR_COSTEER_SETTINGS.duplication_share_threshold,
         )
         
         # Initialize consistency checker if enabled
@@ -540,6 +542,37 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                     # response may still satisfy the requested direction.
                     continue
 
+                blend_check = getattr(self, "weighted_blend_check", "crossover")
+                blends = (
+                    fixed_weight_blends(expr)
+                    if blend_check == "all"
+                    or (blend_check == "crossover" and getattr(self, "evolution_phase", "") == "crossover")
+                    else []
+                )
+                if blends:
+                    logger.warning(f"Fixed-weight blend in {factor_name}: {blends[0]}")
+                    blend_feedback = (
+                        f"Weight validation failed for {factor_name}: `{blends[0]}` adds signals with unequal "
+                        "hand-picked weights. Such weights are fitted to the validation data. Combine the signals "
+                        "structurally instead (condition or gate one on the other, or use their interaction), or "
+                        "use an equal-weight sum of cross-sectional ranks such as RANK(A) + RANK(B)."
+                    )
+                    expression_duplication_prompt = blend_feedback
+                    user_prompt = (
+                        Environment(undefined=StrictUndefined)
+                        .from_string(qa_prompt_dict["hypothesis2experiment"]["user_prompt"])
+                        .render(
+                            targets=self.targets,
+                            target_hypothesis=context["target_hypothesis"],
+                            hypothesis_and_feedback=context["hypothesis_and_feedback"],
+                            function_lib_description=context["function_lib_description"],
+                            target_list=context["target_list"],
+                            RAG=context["RAG"],
+                            expression_duplication=blend_feedback,
+                        )
+                    )
+                    continue
+
                 # Check if expression is parsable
                 if not self.factor_regulator.is_parsable(expr):
                     logger.info(f"Failed to parse expr: {expr}, retrying...")
@@ -601,6 +634,7 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                                 prev_expression=expr,
                                 duplicated_subtree_size=eval_dict['duplicated_subtree_size'],
                             duplication_threshold=self.factor_regulator.duplication_threshold,
+                            duplicate_reason=self.factor_regulator.duplicate_reason(eval_dict),
                             duplicated_subtree=eval_dict.get('duplicated_subtree', ''),
                             matched_alpha=eval_dict.get('matched_alpha', ''),
                             free_args_ratio=free_args_ratio,

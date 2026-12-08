@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from math import isfinite
 import os
+import re
 from typing import Any, Iterable
 
 import pandas as pd
@@ -58,18 +59,54 @@ def _lookup(metrics: dict[str, float], names: tuple[str, ...], suffixes=()):
     return None
 
 
-def extract_evolution_metrics(result: Any) -> dict[str, float | None]:
-    """Score every candidate and represent a trajectory by its best factor."""
-    raw = _numeric_items(result)
+# Metrics shown when a round is compared with its parent: IC family, net
+# long/short/long-short portfolio results, decile shape and FF5+Mom alpha.
+_COMPARISON_METRIC = re.compile(
+    r"^(IC|ICIR|Rank IC|Rank ICIR)$"
+    r"|^\w+\.(long|short|long_short)\.(annualized_net_return|sharpe_ratio|max_drawdown|annualized_turnover)$"
+    r"|^\w+\.decile_(monotonicity|top_minus_bottom_annualized_return)$"
+    r"|^\w+\.asset_pricing\.ff5_mom\.(alpha_annualized|alpha_t_stat)$"
+)
+
+
+def portfolio_leg() -> str:
+    """The leg evolution ranks on: long-only for A-shares, long-short elsewhere."""
+    return "long" if os.environ.get("MARKET_MODE", "us").strip().lower() == "cn" else "long_short"
+
+
+def comparison_metrics(metrics: dict[str, float]) -> dict[str, float]:
+    return {k: v for k, v in metrics.items() if _COMPARISON_METRIC.match(k)}
+
+
+def _scored_candidates(result: Any) -> list[tuple[float, str, dict[str, float], dict]]:
     market_mode = os.environ.get("MARKET_MODE", "us").strip().lower()
-    portfolio_leg = "long" if market_mode == "cn" else "long_short"
     candidates = []
-    for factor_name, metrics in _factor_metric_sets(raw).items():
+    for factor_name, metrics in _factor_metric_sets(_numeric_items(result)).items():
         assessment = assess_factor_quality({
             "backtest_results": metrics,
             "market_mode": market_mode,
         })
         candidates.append((float(assessment.get("score", 0.0)), factor_name, metrics, assessment))
+    return candidates
+
+
+def best_factor(result: Any) -> dict[str, Any] | None:
+    """The candidate a round is represented by: its highest evolution score.
+
+    ``metrics`` keeps only the comparison metrics, so the record stays small
+    enough to store on every trajectory.
+    """
+    candidates = _scored_candidates(result)
+    if not candidates:
+        return None
+    score, name, metrics, _ = max(candidates, key=lambda item: item[0])
+    return {"name": name, "evolution_score": score, "metrics": comparison_metrics(metrics)}
+
+
+def extract_evolution_metrics(result: Any) -> dict[str, float | None]:
+    """Score every candidate and represent a trajectory by its best factor."""
+    portfolio_leg_name = portfolio_leg()
+    candidates = _scored_candidates(result)
     if not candidates:
         return {
             "IC": None, "ICIR": None, "RankIC": None, "RankICIR": None,
@@ -85,18 +122,18 @@ def extract_evolution_metrics(result: Any) -> dict[str, float | None]:
         "RankICIR": _lookup(metrics, ("Rank ICIR", "RankICIR", "rank_icir"), (".Rank ICIR", ".rank_icir")),
         "annualized_return": _lookup(
             metrics,
-            (f"day.{portfolio_leg}.annualized_net_return", "1day.excess_return_with_cost.annualized_return"),
-            (f".{portfolio_leg}.annualized_net_return",),
+            (f"day.{portfolio_leg_name}.annualized_net_return", "1day.excess_return_with_cost.annualized_return"),
+            (f".{portfolio_leg_name}.annualized_net_return",),
         ),
         "information_ratio": _lookup(
             metrics,
-            (f"day.{portfolio_leg}.sharpe_ratio", "1day.excess_return_with_cost.information_ratio"),
-            (f".{portfolio_leg}.sharpe_ratio",),
+            (f"day.{portfolio_leg_name}.sharpe_ratio", "1day.excess_return_with_cost.information_ratio"),
+            (f".{portfolio_leg_name}.sharpe_ratio",),
         ),
         "max_drawdown": _lookup(
             metrics,
-            (f"day.{portfolio_leg}.max_drawdown", "1day.excess_return_with_cost.max_drawdown"),
-            (f".{portfolio_leg}.max_drawdown",),
+            (f"day.{portfolio_leg_name}.max_drawdown", "1day.excess_return_with_cost.max_drawdown"),
+            (f".{portfolio_leg_name}.max_drawdown",),
         ),
         "evolution_score": score,
         "evolution_score_coverage": float(assessment.get("coverage", 0.0)),

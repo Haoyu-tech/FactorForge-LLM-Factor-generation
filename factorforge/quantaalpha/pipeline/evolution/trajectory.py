@@ -101,38 +101,59 @@ class StrategyTrajectory:
         coverage = self.backtest_metrics.get("evolution_score_coverage", 0) or 0
         return score is not None and score > 0 and coverage > 0
     
+    def planning_direction_ids(self) -> list[int]:
+        """Planning directions this trajectory descends from.
+
+        ``direction_id`` is only the branch slot inside a round (mutation and
+        crossover number their tasks 0, 1, ...), so lineage is kept separately.
+        Pools written before lineage was recorded fall back to the original
+        round's slot, which there is the planning direction.
+        """
+        recorded = self.extra_info.get("planning_direction_ids")
+        if isinstance(recorded, list):
+            return [int(d) for d in recorded]
+        return [self.direction_id] if self.phase == RoundPhase.ORIGINAL else []
+
+    def feedback_text(self) -> str:
+        """The evaluator's full feedback: structured fields when kept, else the raw text."""
+        d = self.feedback_details or {}
+        parts = [
+            f"{label}: {d[key]}"
+            for key, label in (
+                ("observations", "Observations"),
+                ("hypothesis_evaluation", "Evaluation"),
+                ("new_hypothesis", "Suggested next hypothesis"),
+                ("reason", "Reasoning"),
+            )
+            if d.get(key)
+        ]
+        if "decision" in d:
+            parts.append(f"Accepted as best result: {d['decision']}")
+        return "\n".join(parts) if parts else (self.feedback or "")
+
     def to_summary_text(self) -> str:
-        """Generate a concise summary for use in prompts."""
+        """Summary for prompts: the full hypothesis, every factor and the full feedback."""
         parts = []
-        
-        # Hypothesis
         if self.hypothesis:
-            parts.append(f"Hypothesis: {self.hypothesis[:500]}...")
-
-        # Factors
+            parts.append(f"Hypothesis: {self.hypothesis}")
         if self.factors:
-            factor_strs = []
-            for f in self.factors[:5]:  # Limit to 5 factors
-                name = f.get("name", "unknown")
-                expr = f.get("expression", "")[:100]
-                factor_strs.append(f"  - {name}: {expr}")
+            factor_strs = [
+                f"  - {f.get('name', 'unknown')}: {f.get('expression', '')}"
+                for f in self.factors
+            ]
             parts.append("Factors:\n" + "\n".join(factor_strs))
-
-        # Metrics
         if self.backtest_metrics:
             metrics_str = ", ".join(
                 f"{k}={v:.4f}" for k, v in self.backtest_metrics.items()
-                if v is not None
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
             )
             if metrics_str:
                 parts.append(f"Metrics: {metrics_str}")
-
-        # Feedback
-        if self.feedback:
-            parts.append(f"Feedback: {self.feedback[:300]}...")
-        
+        feedback = self.feedback_text()
+        if feedback:
+            parts.append(f"Feedback:\n{feedback}")
         return "\n\n".join(parts)
-    
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         d = asdict(self)
