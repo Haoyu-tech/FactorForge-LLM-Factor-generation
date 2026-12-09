@@ -1,13 +1,13 @@
 """Safe cleanup of disposable QuantaAlpha mining artifacts."""
 from __future__ import annotations
 
-import hashlib
 import json
+import os
 import re
 import shutil
 import time
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 
 _MD5_FILE = re.compile(r"^[0-9a-f]{32}\.pkl$", re.IGNORECASE)
@@ -59,45 +59,52 @@ def _remove(path: Path, *, allowed_root: Path, dry_run: bool) -> int:
     return amount
 
 
-def _referenced_factor_cache_keys(factorlib_dir: Path) -> set[str]:
-    """Return signals needed by the newest library for each market universe.
+def _referenced_factor_caches(
+    factorlib_dir: Path, environment: Mapping[str, str], project_root: Path,
+) -> tuple[set[str], set[str]]:
+    """Return the signals needed by the newest library of each market universe.
 
     Historical library JSON files already contain their saved charts and
     statistics. Keeping a full daily stock-by-factor signal for every old
     snapshot made disk use grow by roughly one large file per mined factor.
     If an old factor later needs a new split or heatmap, its signal can be
     reconstructed from the stored expression on demand.
+
+    Signals live in one folder per store, universe and store build (see
+    ``quantaalpha.factors.signal_cache``). Returns the referenced files as
+    ``"<scope>/<md5>.pkl"`` and the universes whose store could not be read
+    (for example an unmounted volume); nothing of theirs is removed.
     """
-    keys: set[str] = set()
-    newest: dict[tuple[str, str], tuple[float, dict]] = {}
+    from quantaalpha.factors.signal_cache import (
+        cache_scope, expression_key, library_market, library_store_env,
+        store_and_market, store_built_at,
+    )
+
+    newest: dict[tuple[str, str], tuple[float, Path, dict]] = {}
     for library in factorlib_dir.glob("all_factors_library*.json"):
         try:
             payload = json.loads(library.read_text(encoding="utf-8"))
         except Exception:
             continue
-        metadata = payload.get("metadata", {}) if isinstance(payload, dict) else {}
-        filename = library.name.lower()
-        market_mode = str(metadata.get("market_mode") or (
-            "cn" if "all_factors_library_cn_" in filename else "us"
-        )).lower()
-        market = str(metadata.get("market") or "").lower()
-        if not market:
-            if market_mode == "cn":
-                market = next((name for name in ("csi300", "csi500", "sme_composite")
-                               if f"all_factors_library_cn_{name}" in filename), "csi300")
-            else:
-                market = "sp500"
-        scope = (market_mode, market)
+        scope = library_market(library, payload if isinstance(payload, dict) else {})
         modified = library.stat().st_mtime
         if scope not in newest or modified > newest[scope][0]:
-            newest[scope] = (modified, payload)
+            newest[scope] = (modified, library, payload)
 
-    for _, payload in newest.values():
+    referenced: set[str] = set()
+    unreadable: set[str] = set()
+    for _, library, payload in newest.values():
+        env = library_store_env(library, payload, environment, project_root)
+        store, market = store_and_market(env)
+        if not store or store_built_at(store, project_root) is None:
+            unreadable.add(market)
+            continue
+        folder = cache_scope(store, market, project_root)
         for factor in (payload.get("factors", {}) or {}).values():
             expression = str(factor.get("factor_expression", "")).strip()
             if expression:
-                keys.add(hashlib.md5(expression.encode()).hexdigest())
-    return keys
+                referenced.add(f"{folder}/{expression_key(expression)}.pkl")
+    return referenced, unreadable
 
 
 def cleanup_mining_artifacts(
@@ -109,6 +116,7 @@ def cleanup_mining_artifacts(
     stale_hours: float = 24.0,
     log_cache_hours: float = 6.0,
     orphan_factor_cache_hours: float = 24.0,
+    environment: Mapping[str, str] | None = None,
     dry_run: bool = False,
 ) -> dict:
     """Remove disposable caches without touching datasets or published results."""
@@ -159,15 +167,34 @@ def cleanup_mining_artifacts(
             if _old_enough(path, log_cache_hours, now):
                 remove(path, "log_pickle_cache", log_root)
 
-    # Keep full signals for each market's newest library. Historical JSONs keep
-    # their compact charts/statistics; a missing old signal is rebuilt lazily.
+    # Keep full signals for each market's newest library, in the folder of the
+    # store build it is read from. Historical JSONs keep their compact
+    # charts/statistics; a missing old signal is rebuilt lazily. Folders of an
+    # earlier store build are no longer read, so their files are orphans.
+    # Files directly under factor_cache use the retired formula-only key or
+    # the backtest's dataset key and are never referenced.
+    from quantaalpha.factors.signal_cache import scope_market
+
     factor_cache = project / "data" / "results" / "factor_cache"
-    referenced = _referenced_factor_cache_keys(project / "data" / "factorlib")
+    referenced, unreadable = _referenced_factor_caches(
+        project / "data" / "factorlib",
+        os.environ if environment is None else environment,
+        project,
+    )
     if factor_cache.exists():
         for path in factor_cache.glob("*.pkl"):
-            if (_MD5_FILE.match(path.name) and path.stem not in referenced
-                    and _old_enough(path, orphan_factor_cache_hours, now)):
+            if _MD5_FILE.match(path.name) and _old_enough(path, orphan_factor_cache_hours, now):
                 remove(path, "orphan_factor_cache", factor_cache)
+        for folder in factor_cache.iterdir():
+            if not folder.is_dir() or scope_market(folder.name) in unreadable:
+                continue
+            for path in folder.glob("*.pkl"):
+                if (_MD5_FILE.match(path.name)
+                        and f"{folder.name}/{path.name}" not in referenced
+                        and _old_enough(path, orphan_factor_cache_hours, now)):
+                    remove(path, "orphan_factor_cache", factor_cache)
+            if not dry_run and not any(folder.iterdir()):
+                folder.rmdir()
 
     total = sum(item["bytes"] for item in removed)
     return {

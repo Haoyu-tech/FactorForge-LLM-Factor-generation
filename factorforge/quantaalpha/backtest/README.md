@@ -179,7 +179,7 @@ backtest:
 - `DECAYLINEAR(A, d)`: 线性衰减平均
 
 ### 数学运算
-- `LOG(A)`, `SQRT(A)`, `POW(A, n)`, `EXP(A)`
+- `LOG(A)` (ln A), `LOG1P(A)` (ln(1+A)), `SQRT(A)`, `POW(A, n)`, `EXP(A)`
 - `ABS(A)`, `SIGN(A)`, `INV(A)`, `FLOOR(A)`
 - `MAX(A, B)`, `MIN(A, B)`, `PROD(A, n)`
 

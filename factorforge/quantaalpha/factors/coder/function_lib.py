@@ -630,11 +630,14 @@ def SQRT(df: pd.DataFrame):
     return df.apply(np.sqrt)
 
 @datatype_adapter
-def LOG(df:pd.DataFrame):
-    """Natural logarithm."""
-    if isinstance(df, int):
-        return np.log(df)
-    return (df+1).apply(np.log)
+def LOG(df: pd.DataFrame):
+    """Natural logarithm of each input value."""
+    return np.log(df)
+
+@datatype_adapter
+def LOG1P(df: pd.DataFrame):
+    """ln(1 + x) of each input value, e.g. a log return from a simple return."""
+    return np.log1p(df)
 
 @datatype_adapter
 def INV(df: pd.DataFrame):

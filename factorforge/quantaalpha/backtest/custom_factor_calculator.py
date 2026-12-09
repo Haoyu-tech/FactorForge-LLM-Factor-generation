@@ -35,7 +35,8 @@ os.environ.setdefault('JOBLIB_START_METHOD', 'loky')
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CACHE_DIR = Path(os.environ.get("FACTOR_CACHE_DIR", "data/results/factor_cache"))
+# Anchored to the project root, whatever the working directory.
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parents[2] / os.environ.get("FACTOR_CACHE_DIR", "data/results/factor_cache")
 
 
 class CustomFactorCalculator:
@@ -103,26 +104,39 @@ class CustomFactorCalculator:
         self._data_prepared = True
         logger.debug(f"Data prepared: {len(df)} rows, cols: {list(df.columns)}")
     
+    def _provider_uri(self) -> str:
+        data_config = (self._config or {}).get('data', {})
+        return str(
+            os.environ.get('QLIB_DATA_DIR')
+            or os.environ.get('QLIB_PROVIDER_URI')
+            or data_config.get('provider_uri', '')
+        )
+
     def _get_cache_key(self, expr: str) -> str:
         """Build a dataset-scoped cache key.
 
         The same expression can be mined on different markets and date ranges.
         Keying only by expression silently reused CSI data for S&P 500 runs and
         also reused factor files that ended before the configured test period.
+        The store's build identity is part of the key, so values computed on a
+        store that has since been rebuilt are not reused.
         """
+        from quantaalpha.factors.signal_cache import formula_revision, store_build_id
+
         data_config = (self._config or {}).get('data', {})
+        provider = self._provider_uri()
         dataset_scope = {
             'return_semantics_version': 2,
-            'provider_uri': str(
-                os.environ.get('QLIB_DATA_DIR')
-                or os.environ.get('QLIB_PROVIDER_URI')
-                or data_config.get('provider_uri', '')
-            ),
+            'provider_uri': provider,
+            'store_build': store_build_id(provider) if provider else 'unknown',
             'region': data_config.get('region', ''),
             'market': data_config.get('market', ''),
             'start_time': data_config.get('start_time', ''),
             'end_time': data_config.get('end_time', ''),
         }
+        revision = formula_revision(expr)
+        if revision:
+            dataset_scope['formula_revision'] = revision
         payload = json.dumps(
             {'expression': expr, 'dataset': dataset_scope},
             sort_keys=True,
@@ -185,7 +199,7 @@ class CustomFactorCalculator:
                 return None
         return None
     
-    def _load_from_cache_location(self, cache_location: Dict) -> Optional[pd.Series]:
+    def _load_from_cache_location(self, cache_location: Dict, expression: str) -> Optional[pd.Series]:
         """Load factor from path given in cache_location."""
         if not cache_location:
             return None
@@ -197,6 +211,13 @@ class CustomFactorCalculator:
         h5_file = Path(result_h5_path)
         if not h5_file.exists():
             logger.debug(f"Cache file not found: {result_h5_path}")
+            return None
+        from quantaalpha.factors.signal_cache import h5_is_current
+        if not h5_is_current(
+            h5_file, self._provider_uri(), expression=expression,
+            cached_revision=cache_location.get("formula_revision", ""),
+        ):
+            logger.warning(f"    Ignore factor values with an outdated store or formula revision [{result_h5_path}]")
             return None
         
         try:
@@ -442,7 +463,7 @@ class CustomFactorCalculator:
             if use_cache and cache_location:
                 h5_path = cache_location.get('result_h5_path', '')
                 if h5_path:
-                    result = self._load_from_cache_location(cache_location)
+                    result = self._load_from_cache_location(cache_location, factor_expr)
                     if result is not None:
                         cache_location_hit_count += 1
                         results[factor_name] = result

@@ -488,27 +488,113 @@ def _find_factor_jsons() -> List[str]:
 
 def _factor_library_scope(path: str | Path, raw: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     """Return the market ownership of a library; legacy files are US/S&P 500."""
-    metadata = (raw or {}).get("metadata", {}) if isinstance(raw, dict) else {}
-    market_mode = str(metadata.get("market_mode") or "").lower()
-    market = str(metadata.get("market") or "").lower()
-    filename = Path(path).name.lower()
-    if not market_mode:
-        if "all_factors_library_crypto_" in filename:
-            market_mode = "crypto"
-        else:
-            market_mode = "cn" if "all_factors_library_cn_" in filename else "us"
-    if not market:
-        if market_mode == "crypto":
-            market = "binance_usdm"
-        elif market_mode == "cn":
-            market = next(
-                (value for value in ("csi300", "csi500", "sme_composite")
-                 if f"all_factors_library_cn_{value}" in filename),
-                "csi300",
-            )
-        else:
-            market = "sp500"
+    from quantaalpha.factors.signal_cache import library_market
+    market_mode, market = library_market(path, raw)
     return {"marketMode": market_mode, "market": market, "label": MARKET_LABELS.get(market, market)}
+
+
+def _library_evaluation_env(
+    library_path: Path,
+    library_payload: Optional[Dict[str, Any]],
+    factor_info: Optional[Dict[str, Any]],
+    base_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Environment that evaluates a library's factor on its own market, store and windows."""
+    from quantaalpha.factors.signal_cache import library_market, library_store_env
+
+    evaluation_env = dict(base_env if base_env is not None else _load_dotenv_dict())
+    market_mode, _ = library_market(library_path, library_payload)
+    date_prefix = "CRYPTO" if market_mode == "crypto" else ("CN" if market_mode == "cn" else "US")
+    for stem in ("TRAIN", "VALID", "TEST"):
+        for boundary in ("START", "END"):
+            generic_key = f"{stem}_{boundary}_DATE"
+            specific_key = f"{date_prefix}_{generic_key}"
+            if evaluation_env.get(specific_key):
+                evaluation_env[generic_key] = evaluation_env[specific_key]
+    evaluation_env = library_store_env(library_path, library_payload, evaluation_env, PROJECT_ROOT)
+
+    metadata = (library_payload or {}).get("metadata", {})
+    factor_metadata = factor_info.get("metadata", {}) if isinstance(factor_info, dict) else {}
+    split_windows = factor_metadata.get("split_windows") or metadata.get("split_windows") or {}
+    key_map = {
+        "train": ("TRAIN_START_DATE", "TRAIN_END_DATE"),
+        "valid": ("VALID_START_DATE", "VALID_END_DATE"),
+        "test": ("TEST_START_DATE", "TEST_END_DATE"),
+    }
+    for split_name, keys in key_map.items():
+        window = split_windows.get(split_name) if isinstance(split_windows, dict) else None
+        if isinstance(window, (list, tuple)) and len(window) == 2 and all(window):
+            evaluation_env[keys[0]], evaluation_env[keys[1]] = str(window[0]), str(window[1])
+    if metadata.get("evaluation_frequencies"):
+        evaluation_env["MINING_EVALUATION_FREQUENCIES"] = str(metadata["evaluation_frequencies"])
+    stored_filters = metadata.get("market_filters") or {}
+    for stored_key, env_key in (
+        ("exclude_st", "CN_EXCLUDE_ST"),
+        ("exclude_new_stocks", "CN_EXCLUDE_NEW_STOCKS"),
+        ("exclude_chinext", "CN_EXCLUDE_CHINEXT"),
+        ("exclude_star", "CN_EXCLUDE_STAR"),
+        ("exclude_bse", "CN_EXCLUDE_BSE"),
+        ("new_stock_min_trading_days", "CN_NEW_STOCK_MIN_TRADING_DAYS"),
+    ):
+        if stored_key in stored_filters:
+            evaluation_env[env_key] = str(stored_filters[stored_key])
+    return evaluation_env
+
+
+def _split_evaluation_env(
+    library_path: Path,
+    library_payload: Optional[Dict[str, Any]],
+    factor_info: Optional[Dict[str, Any]],
+) -> Dict[str, str]:
+    """The environment a split evaluation of this library's factor runs under."""
+    evaluation_env = _library_evaluation_env(library_path, library_payload, factor_info)
+
+    # Libraries created before split metadata was introduced can recover the
+    # exact settings from the still-known mining task that produced them.
+    filename = Path(library_path).name
+    for task in tasks.values():
+        config = task.get("config", {})
+        suffix = config.get("librarySuffix")
+        if not suffix or filename != f"all_factors_library_{suffix}.json":
+            continue
+        for camel, env_key in (
+            ("trainStartDate", "TRAIN_START_DATE"), ("trainEndDate", "TRAIN_END_DATE"),
+            ("validStartDate", "VALID_START_DATE"), ("validEndDate", "VALID_END_DATE"),
+            ("testStartDate", "TEST_START_DATE"), ("testEndDate", "TEST_END_DATE"),
+        ):
+            if config.get(camel):
+                evaluation_env[env_key] = str(config[camel])
+        evaluation_env["MINING_EVALUATION_FREQUENCIES"] = ",".join(
+            config.get("evaluationFrequencies") or ["day", "week", "month"]
+        )
+        for camel, env_key in (
+            ("excludeSt", "CN_EXCLUDE_ST"), ("excludeNewStocks", "CN_EXCLUDE_NEW_STOCKS"),
+            ("excludeChiNext", "CN_EXCLUDE_CHINEXT"), ("excludeStar", "CN_EXCLUDE_STAR"),
+            ("excludeBse", "CN_EXCLUDE_BSE"),
+        ):
+            if camel in config:
+                evaluation_env[env_key] = "true" if config[camel] else "false"
+        if config.get("newStockMinTradingDays") is not None:
+            evaluation_env["CN_NEW_STOCK_MIN_TRADING_DAYS"] = str(config["newStockMinTradingDays"])
+        break
+    return evaluation_env
+
+
+def _library_split_settings_key(library_path: str | Path, metadata: Dict[str, Any]) -> Optional[str]:
+    """Settings key a library's saved split results must carry to be shown.
+
+    Split dates are not part of the key, so one key serves every factor and
+    split in the library. Only the metadata is needed, so a cached library
+    summary can be checked without parsing the library again. None means the
+    key cannot be worked out (e.g. the store is not configured); results are
+    then shown as before rather than all hidden.
+    """
+    from quantaalpha.factors.split_evaluation import split_settings_key
+    try:
+        env = _split_evaluation_env(Path(library_path), {"metadata": metadata or {}}, None)
+        return split_settings_key({**os.environ, **env}, PROJECT_ROOT)
+    except Exception:
+        return None
 
 
 def _build_total_factor_library(
@@ -607,8 +693,19 @@ def _valid_factor_split_results(
     factor_info: Dict[str, Any],
     library_metadata: Dict[str, Any],
     market_mode: str,
+    *,
+    check_formula_revision: bool = True,
+    settings_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Hide stale cross-market caches whose dates do not match this library."""
+    """Hide cached evaluations that no longer match the library or formula.
+
+    With ``settings_key`` (see ``_library_split_settings_key``), also hide
+    results computed under other evaluation settings: another store build,
+    universe, cost, quantile, frequency or market filter.
+    """
+    from quantaalpha.factors.signal_cache import formula_revision
+
+    revision = formula_revision(factor_info.get("factor_expression", ""))
     expected = _factor_split_windows(factor_info, library_metadata, market_mode)
     benchmark_records = library_metadata.get("benchmark_curves", {}) \
         if isinstance(library_metadata, dict) else {}
@@ -618,6 +715,10 @@ def _valid_factor_split_results(
         if not isinstance(result, dict):
             continue
         if window and [str(result.get("startDate")), str(result.get("endDate"))] != [str(window[0]), str(window[1])]:
+            continue
+        if check_formula_revision and result.get("formulaRevision", "") != revision:
+            continue
+        if settings_key is not None and result.get("settingsKey") != settings_key:
             continue
         output = dict(result)
         benchmark = benchmark_records.get(split) if isinstance(benchmark_records, dict) else None
@@ -651,7 +752,7 @@ def _prune_stale_factor_split_caches() -> Dict[str, Any]:
                 if not isinstance(stored, dict) or not stored:
                     continue
                 valid = _valid_factor_split_results(
-                    factor, metadata, scope["marketMode"]
+                    factor, metadata, scope["marketMode"], check_formula_revision=False
                 )
                 removed += len(stored) - len(valid)
                 if len(valid) != len(stored):
@@ -722,14 +823,22 @@ def _library_summary(path: str | Path) -> Dict[str, Any]:
     """{"scope", "metadata", "rows": [(identity, list entry)]} for one library.
 
     The value is shared between requests: read it, never mutate it.
+    Rows hide split results computed under other evaluation settings, so a
+    settings change (cost, store rebuild, ...) rebuilds the summary even though
+    the library file itself did not change.
     """
-    return _LIBRARY_SUMMARIES.get(path, _build_library_summary)
+    summary = _LIBRARY_SUMMARIES.get(path, _build_library_summary)
+    settings_key = _library_split_settings_key(path, summary["metadata"])
+    if summary.get("splitSettingsKey") == settings_key:
+        return summary
+    return _LIBRARY_SUMMARIES.get(path, _build_library_summary, extra=settings_key)
 
 
 def _build_library_summary(path: str) -> Dict[str, Any]:
     raw = _load_factor_library(path)
     scope = _factor_library_scope(path, raw)
     metadata = raw.get("metadata", {})
+    settings_key = _library_split_settings_key(path, metadata)
     name = Path(path).name
     rows = []
     for factor_id, factor_info in (raw.get("factors") or {}).items():
@@ -740,8 +849,10 @@ def _build_library_summary(path: str) -> Dict[str, Any]:
         canonical_id = str(factor_info.get("factor_id") or factor_id).strip()
         expression = str(factor_info.get("factor_expression") or "").strip()
         identity = ("id", canonical_id) if canonical_id else ("expression", expression)
-        rows.append((identity, _factor_list_entry(factor_id, factor_info, name, scope, metadata)))
-    return {"scope": scope, "metadata": metadata, "rows": rows}
+        rows.append((identity, _factor_list_entry(
+            factor_id, factor_info, name, scope, metadata, split_settings_key=settings_key,
+        )))
+    return {"scope": scope, "metadata": metadata, "rows": rows, "splitSettingsKey": settings_key}
 
 
 def _assess_quality(factor_info: Dict[str, Any]) -> Dict[str, Any]:
@@ -1381,6 +1492,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
                     cleanup_mining_artifacts,
                     PROJECT_ROOT,
                     **cleanup_paths,
+                    environment=locals().get("dotenv") or _load_dotenv_dict(),
                     stale_hours=float(locals().get("dotenv", {}).get("CACHE_RETENTION_HOURS", "24")),
                     log_cache_hours=float(locals().get("dotenv", {}).get("LOG_CACHE_RETENTION_HOURS", "6")),
                     orphan_factor_cache_hours=float(
@@ -1746,12 +1858,18 @@ def _factor_list_entry(
     source_library: str,
     scope: Dict[str, str],
     metadata: Dict[str, Any],
+    split_settings_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """One factor's row in the factor list, with quality and headline metrics."""
     bt = factor_info.get("backtest_results", {})
     factor_market_mode = factor_info.get("market_mode") or scope.get("marketMode", "us")
+    # Quality reads train/validation split results, so score only current ones.
+    split_results = _valid_factor_split_results(
+        factor_info, metadata, factor_market_mode, settings_key=split_settings_key,
+    )
     quality_assessment = _assess_quality({
         **factor_info,
+        "split_results": split_results,
         "market_mode": factor_market_mode,
     })
     q = quality_assessment["quality"]
@@ -1786,7 +1904,7 @@ def _factor_list_entry(
         "qualityScore": quality_assessment["score"],
         "qualityAssessment": quality_assessment,
         "backtestResults": bt,
-        "splitResults": _valid_factor_split_results(factor_info, metadata, factor_market_mode),
+        "splitResults": split_results,
         # Extract key metrics
         "ic": ic,
         "icir": icir,
@@ -1963,6 +2081,7 @@ def _correlation_factor_records(library: Optional[str], factor_ids: List[str]) -
             if factor_id in requested_set and factor_id not in found:
                 record = dict(info)
                 record["factor_id"] = factor_id
+                record["_library_path"] = str(path)
                 found[factor_id] = record
                 used = True
         if used:
@@ -1986,14 +2105,32 @@ async def factor_correlation(req: FactorCorrelationRequest):
     # Correlation should not silently exclude formula-backed factors merely
     # because their old workspace/cache was cleaned. Rebuild missing values
     # from the stored expression and persist the stable cache for reuse.
+    # Each factor is read and rebuilt on its own library's market and store.
+    from quantaalpha.factors.signal_cache import (
+        cache_scope, h5_is_current, signal_cache_path, store_and_market,
+    )
     factor_cache_dir = PROJECT_ROOT / "data" / "results" / "factor_cache"
     missing_records = []
+    evaluation_envs: Dict[str, Dict[str, str]] = {}
     for record in records:
+        library_path = Path(record.pop("_library_path"))
+        env = _library_evaluation_env(library_path, _load_factor_library(str(library_path)), record, dotenv)
+        evaluation_envs[record["factor_id"]] = env
+        store, market = store_and_market(env)
+        record["store_dir"] = store
         expression = str(record.get("factor_expression") or "").strip()
-        stable = factor_cache_dir / f"{hashlib.md5(expression.encode()).hexdigest()}.pkl" if expression else None
-        h5_raw = (record.get("cache_location") or {}).get("result_h5_path")
-        h5_path = Path(h5_raw) if h5_raw else None
-        if not ((stable and stable.exists()) or (h5_path and h5_path.exists())):
+        try:
+            scope = cache_scope(store, market, PROJECT_ROOT)
+        except ValueError as exc:
+            record["cache_recompute_error"] = str(exc)
+            continue
+        stable = signal_cache_path(factor_cache_dir, scope, expression) if expression else None
+        record["signal_cache_path"] = str(stable) if stable else None
+        location = record.get("cache_location") or {}
+        if not ((stable and stable.exists()) or h5_is_current(
+            location.get("result_h5_path"), store, PROJECT_ROOT, expression=expression,
+            cached_revision=location.get("formula_revision", ""),
+        )):
             missing_records.append(record)
     recomputed_names = []
     if missing_records:
@@ -2004,7 +2141,7 @@ async def factor_correlation(req: FactorCorrelationRequest):
                     ensure_factor_signal_cache,
                     record,
                     PROJECT_ROOT,
-                    dotenv,
+                    evaluation_envs[record["factor_id"]],
                 )
                 recomputed_names.append(str(record.get("factor_name") or record.get("factor_id") or "factor"))
             except Exception as exc:
@@ -2013,11 +2150,13 @@ async def factor_correlation(req: FactorCorrelationRequest):
     signature = {
         "factor_ids": [record["factor_id"] for record in records],
         "expressions": [record.get("factor_expression", "") for record in records],
+        # The scoped cache paths name each store's build, so a rebuild invalidates.
+        "signal_caches": [record.get("signal_cache_path") for record in records],
         "libraries": [(str(path), path.stat().st_mtime_ns) for path in library_paths],
         "method": req.method,
         "start": start_date,
         "end": end_date,
-        "version": 1,
+        "version": 2,
     }
     cache_key = hashlib.sha256(
         json.dumps(signature, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -2037,7 +2176,6 @@ async def factor_correlation(req: FactorCorrelationRequest):
             start_date,
             end_date,
             req.method,
-            PROJECT_ROOT / "data" / "results" / "factor_cache",
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2073,7 +2211,7 @@ async def get_cache_status(
 
     # Import from core library
     from quantaalpha.factors.library import FactorLibraryManager
-    result = FactorLibraryManager.check_cache_status(lib_path)
+    result = FactorLibraryManager.check_cache_status(lib_path, environment=_load_dotenv_dict())
     return ApiResponse(success=True, data=result)
 
 
@@ -2098,7 +2236,7 @@ async def warm_cache(
         raise HTTPException(status_code=404, detail=f"Factor library not found: {library}")
 
     from quantaalpha.factors.library import FactorLibraryManager
-    result = FactorLibraryManager.warm_cache_from_json(lib_path)
+    result = FactorLibraryManager.warm_cache_from_json(lib_path, environment=_load_dotenv_dict())
     # Build a clear message
     parts = []
     if result['synced']:
@@ -2226,89 +2364,10 @@ async def get_factor_split_evaluation(
     if library_path is None:
         raise HTTPException(status_code=404, detail="Factor not found")
 
-    evaluation_env = _load_dotenv_dict()
-    scope = _factor_library_scope(library_path, library_payload)
-    evaluation_env["MARKET_MODE"] = scope["marketMode"]
-    evaluation_env["QLIB_MARKET"] = scope["market"]
-    date_prefix = "CRYPTO" if scope["marketMode"] == "crypto" else ("CN" if scope["marketMode"] == "cn" else "US")
-    for stem in ("TRAIN", "VALID", "TEST"):
-        for boundary in ("START", "END"):
-            generic_key = f"{stem}_{boundary}_DATE"
-            specific_key = f"{date_prefix}_{generic_key}"
-            if evaluation_env.get(specific_key):
-                evaluation_env[generic_key] = evaluation_env[specific_key]
-    if scope["marketMode"] == "crypto":
-        evaluation_env["QLIB_REGION"] = "us"
-        evaluation_env["DATA_SOURCE"] = "binance_futures"
-        evaluation_env["QLIB_DATA_DIR"] = evaluation_env.get(
-            "CRYPTO_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "binance_usdm")
-        )
-    elif scope["marketMode"] == "cn":
-        evaluation_env["QLIB_REGION"] = "cn"
-        evaluation_env["QLIB_DATA_DIR"] = evaluation_env.get(
-            "CN_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "cn_market")
-        )
-    else:
-        evaluation_env["QLIB_REGION"] = "us"
-        if is_crsp_all(scope["market"]) or evaluation_env.get("WRDS_QLIB_DATA_DIR"):
-            evaluation_env["QLIB_DATA_DIR"] = wrds_qlib_dir(scope["market"], evaluation_env, PROJECT_ROOT)
+    evaluation_env = _split_evaluation_env(library_path, library_payload, factor_info)
 
-    metadata = (library_payload or {}).get("metadata", {})
-    factor_metadata = factor_info.get("metadata", {}) if isinstance(factor_info, dict) else {}
-    split_windows = factor_metadata.get("split_windows") or metadata.get("split_windows") or {}
-    key_map = {
-        "train": ("TRAIN_START_DATE", "TRAIN_END_DATE"),
-        "valid": ("VALID_START_DATE", "VALID_END_DATE"),
-        "test": ("TEST_START_DATE", "TEST_END_DATE"),
-    }
-    for split_name, keys in key_map.items():
-        window = split_windows.get(split_name) if isinstance(split_windows, dict) else None
-        if isinstance(window, (list, tuple)) and len(window) == 2 and all(window):
-            evaluation_env[keys[0]], evaluation_env[keys[1]] = str(window[0]), str(window[1])
-    if metadata.get("evaluation_frequencies"):
-        evaluation_env["MINING_EVALUATION_FREQUENCIES"] = str(metadata["evaluation_frequencies"])
-    stored_filters = metadata.get("market_filters") or {}
-    for stored_key, env_key in (
-        ("exclude_st", "CN_EXCLUDE_ST"),
-        ("exclude_new_stocks", "CN_EXCLUDE_NEW_STOCKS"),
-        ("exclude_chinext", "CN_EXCLUDE_CHINEXT"),
-        ("exclude_star", "CN_EXCLUDE_STAR"),
-        ("exclude_bse", "CN_EXCLUDE_BSE"),
-        ("new_stock_min_trading_days", "CN_NEW_STOCK_MIN_TRADING_DAYS"),
-    ):
-        if stored_key in stored_filters:
-            evaluation_env[env_key] = str(stored_filters[stored_key])
-
-    # Libraries created before split metadata was introduced can recover the
-    # exact settings from the still-known mining task that produced them.
-    filename = library_path.name
-    for task in tasks.values():
-        config = task.get("config", {})
-        suffix = config.get("librarySuffix")
-        if not suffix or filename != f"all_factors_library_{suffix}.json":
-            continue
-        for camel, env_key in (
-            ("trainStartDate", "TRAIN_START_DATE"), ("trainEndDate", "TRAIN_END_DATE"),
-            ("validStartDate", "VALID_START_DATE"), ("validEndDate", "VALID_END_DATE"),
-            ("testStartDate", "TEST_START_DATE"), ("testEndDate", "TEST_END_DATE"),
-        ):
-            if config.get(camel):
-                evaluation_env[env_key] = str(config[camel])
-        evaluation_env["MINING_EVALUATION_FREQUENCIES"] = ",".join(
-            config.get("evaluationFrequencies") or ["day", "week", "month"]
-        )
-        for camel, env_key in (
-            ("excludeSt", "CN_EXCLUDE_ST"), ("excludeNewStocks", "CN_EXCLUDE_NEW_STOCKS"),
-            ("excludeChiNext", "CN_EXCLUDE_CHINEXT"), ("excludeStar", "CN_EXCLUDE_STAR"),
-            ("excludeBse", "CN_EXCLUDE_BSE"),
-        ):
-            if camel in config:
-                evaluation_env[env_key] = "true" if config[camel] else "false"
-        if config.get("newStockMinTradingDays") is not None:
-            evaluation_env["CN_NEW_STOCK_MIN_TRADING_DAYS"] = str(config["newStockMinTradingDays"])
-        break
-
-    from quantaalpha.factors.split_evaluation import evaluate_factor_split
+    from quantaalpha.factors.signal_cache import formula_revision
+    from quantaalpha.factors.split_evaluation import evaluate_factor_split, split_settings_key
     try:
         cached_result = (factor_info.get("split_results") or {}).get(split) if isinstance(factor_info, dict) else None
         start_key, end_key = {
@@ -2319,6 +2378,9 @@ async def get_factor_split_evaluation(
         cached_before = bool(
             not force
             and isinstance(cached_result, dict)
+            and cached_result.get("formulaRevision", "") == formula_revision(factor_info.get("factor_expression", ""))
+            and cached_result.get("settingsKey")
+            == split_settings_key({**os.environ, **evaluation_env}, PROJECT_ROOT)
             and str(cached_result.get("startDate")) == str(evaluation_env.get(start_key))
             and str(cached_result.get("endDate")) == str(evaluation_env.get(end_key))
         )
@@ -2365,6 +2427,7 @@ def get_factor_detail(
                     info,
                     raw.get("metadata", {}),
                     scope["marketMode"],
+                    settings_key=_library_split_settings_key(lib_path, raw.get("metadata", {})),
                 )
                 assessment = _assess_quality(info)
                 info["quality"] = assessment["quality"]

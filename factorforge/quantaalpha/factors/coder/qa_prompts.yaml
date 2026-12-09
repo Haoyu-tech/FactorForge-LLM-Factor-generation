@@ -47,7 +47,8 @@ evaluator_code_feedback_v1_system: |-
 
   ### **Mathematical Operations**
   - **PROD(A, n)**: Product of values in A over the past n days. Use `*` for general multiplication.
-  - **LOG(A)**: Natural logarithm of each element in A.
+  - **LOG(A)**: Natural logarithm ln(A) of each element in A (defined for A > 0; LOG(1) = 0).
+  - **LOG1P(A)**: ln(1 + A) of each element in A, e.g. a log return from a simple return.
   - **SQRT(A)**: Square root of each element in A.
   - **POW(A, n)**: Raise each element in A to the power of n.
   - **SIGN(A)**: Sign of each element in A, one of 1, 0, or -1.
@@ -176,7 +177,8 @@ evolving_strategy_factor_implementation_v1_system: |-
 
   ### **Mathematical Operations**
   - **PROD(A, n)**: Product of values in A over the past n days. Use `*` for general multiplication.
-  - **LOG(A)**: Natural logarithm of each element in A.
+  - **LOG(A)**: Natural logarithm ln(A) of each element in A (defined for A > 0; LOG(1) = 0).
+  - **LOG1P(A)**: ln(1 + A) of each element in A, e.g. a log return from a simple return.
   - **SQRT(A)**: Square root of each element in A.
   - **POW(A, n)**: Raise each element in A to the power of n.
   - **SIGN(A)**: Sign of each element in A, one of 1, 0, or -1.
@@ -418,7 +420,8 @@ function_lib_description: |-
 
   ### **Mathematical Operations**
   - **PROD(A, n)**: Product of values in A over the past n days. Use `*` for general multiplication.
-  - **LOG(A)**: Natural logarithm of each element in A.
+  - **LOG(A)**: Natural logarithm ln(A) of each element in A (defined for A > 0; LOG(1) = 0).
+  - **LOG1P(A)**: ln(1 + A) of each element in A, e.g. a log return from a simple return.
   - **SQRT(A)**: Square root of each element in A.
   - **POW(A, n)**: Raise each element in A to the power of n.
   - **SIGN(A)**: Sign of each element in A, one of 1, 0, or -1.

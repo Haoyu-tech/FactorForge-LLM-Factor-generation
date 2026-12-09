@@ -65,7 +65,8 @@ Only the following operations are allowed in expressions:
 
 ### **Mathematical Operations**
 - **PROD(A, n)**: Product of values in A over the past n days.
-- **LOG(A)**: Natural logarithm of each element in A.
+- **LOG(A)**: Natural logarithm ln(A) of each element in A (defined for A > 0; LOG(1) = 0).
+- **LOG1P(A)**: ln(1 + A) of each element in A, e.g. a log return from a simple return.
 - **SQRT(A)**: Square root of each element in A.
 - **POW(A, n)**: Raise each element in A to the power of n.
 - **SIGN(A)**: Sign of each element in A.
@@ -322,7 +323,11 @@ Output format: Just the expression string, nothing else.
     
     def _get_cache_key(self, expr: str) -> str:
         """Cache key from expression."""
-        return hashlib.md5(expr.encode()).hexdigest()
+        from quantaalpha.factors.signal_cache import formula_revision
+
+        revision = formula_revision(expr)
+        key = f"{expr}\0{revision}" if revision else expr
+        return hashlib.md5(key.encode()).hexdigest()
     
     def _load_from_cache(self, expr: str) -> Optional[pd.Series]:
         """Load factor from cache."""
