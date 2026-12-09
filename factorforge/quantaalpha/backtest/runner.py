@@ -31,9 +31,10 @@ def _rank_within_dates_inplace(values: np.ndarray, date_codes: np.ndarray, chunk
     """Replace each column with its per-date pct rank minus 0.5, in place.
 
     Equivalent to ``groupby(date).transform(lambda x: x.rank(pct=True) - 0.5
-    if len(x) > 1 else 0)`` per column (average ties, NaN kept as NaN, single-row
-    dates set to 0), but vectorized and processed a few columns at a time so
-    no full-size float64 temporary is created.
+    if x.count() > 1 else x * 0)`` per column (average ties, NaN kept as NaN,
+    a date with at most one non-missing value set to 0), but vectorized and
+    processed a few columns at a time so no full-size float64 temporary is
+    created.
     """
     if values.size == 0:
         return
@@ -43,7 +44,13 @@ def _rank_within_dates_inplace(values: np.ndarray, date_codes: np.ndarray, chunk
         block = pd.DataFrame(values[:, start:stop])
         ranked = block.groupby(date_codes, sort=False).rank(pct=True).to_numpy(dtype=np.float64)
         ranked -= 0.5
-        ranked[single_row_date] = 0.0
+        missing = np.isnan(values[:, start:stop])
+        if missing.any():
+            # Count only the values present on each date.
+            present = block.notna().groupby(date_codes, sort=False).transform("sum").to_numpy()
+            ranked[(present <= 1) & ~missing] = 0.0
+        else:
+            ranked[single_row_date] = 0.0
         values[:, start:stop] = ranked
 
 
@@ -107,8 +114,13 @@ class BacktestRunner:
             min_train_years: int = 10,
             portfolio_optimization: bool = False,
             correlation_pruning: bool = False,
-            correlation_threshold: float = 0.85) -> Dict:
-        """Run full backtest; returns metrics dict."""
+            correlation_threshold: float = 0.85,
+            run_id: Optional[str] = None) -> Dict:
+        """Run full backtest; returns metrics dict.
+
+        ``run_id`` is written into the metrics file so the caller can load
+        this run's result from the shared output folder.
+        """
         start_time_total = time.time()
         self._init_qlib()
         self._enforce_valid_test_gap()
@@ -258,7 +270,7 @@ class BacktestRunner:
         self._print_results(metrics, total_time)
         self._save_results(metrics, exp_name, factor_source or self.config['factor_source']['type'], 
                           len(factor_expressions) + n_custom_used, total_time,
-                          output_name=output_name)
+                          output_name=output_name, run_id=run_id)
         
         return metrics
     
@@ -557,9 +569,14 @@ class BacktestRunner:
             raise ValueError("No rows after index alignment; cannot run backtest")
         # Preprocess in one float32 buffer instead of concat/fillna/replace/
         # per-column groupby-lambda/copy, each of which duplicated the whole
-        # multi-GB panel. Semantics are unchanged: NaN/inf features -> 0, then
-        # per-date pct-rank - 0.5 (0 for single-stock dates) on all rows, then
-        # drop rows with a missing label and rank the label the same way.
+        # multi-GB panel: NaN/inf features -> 0, then per-date pct-rank - 0.5
+        # (0 for single-stock dates) on all rows, then rank the label the same
+        # way among the names that have one.
+        #
+        # Rows with a missing label are kept. Whether a name's future return
+        # exists (it may delist) is unknown when its prediction is made, so it
+        # must not decide which names are predicted. The model fits only on
+        # rows with a label (ExpandingQlibModel drops the rest).
         feature_cols = list(features_df.columns)
         label_cols = list(label_df.columns)
         row_index = features_df.index
@@ -571,12 +588,6 @@ class BacktestRunner:
 
         label_values = label_df.to_numpy(dtype=np.float64, copy=True)
         del label_df
-        keep = ~np.isnan(label_values).any(axis=1)
-        if not keep.all():
-            feature_values = feature_values[keep]
-            label_values = label_values[keep]
-            row_index = row_index[keep]
-            date_codes = pd.factorize(row_index.get_level_values(0))[0]
         _rank_within_dates_inplace(label_values, date_codes)
 
         logger.debug(f"  Rows after preprocessing: {len(row_index)}")
@@ -1243,7 +1254,7 @@ class BacktestRunner:
     
     def _save_results(self, metrics: Dict, exp_name: str, 
                      factor_source: str, num_factors: int, elapsed: float,
-                     output_name: Optional[str] = None):
+                     output_name: Optional[str] = None, run_id: Optional[str] = None):
         """Save results."""
         output_dir = Path(self.config['experiment'].get('output_dir', './backtest_v2_results'))
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1267,7 +1278,9 @@ class BacktestRunner:
             },
             "elapsed_seconds": elapsed
         }
-        
+        if run_id:
+            result_data["run_id"] = str(run_id)
+
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(result_data, f, ensure_ascii=False, separators=(',', ':'))
         

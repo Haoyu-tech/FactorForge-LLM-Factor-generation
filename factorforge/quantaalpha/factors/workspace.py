@@ -11,7 +11,12 @@ from pathlib import Path
 
 import yaml
 
-from quantaalpha.backtest.calendar_guard import clamp_backtest_end_date, mining_evaluation_split
+from quantaalpha.backtest.calendar_guard import (
+    clamp_backtest_end_date,
+    end_segments_at_realized_labels,
+    mining_evaluation_split,
+    read_calendar,
+)
 
 from rdagent.scenarios.qlib.experiment.workspace import QlibFBWorkspace as _RdagentQlibFBWorkspace
 from rdagent.log import rdagent_logger as logger
@@ -68,9 +73,21 @@ class QlibFBWorkspace(_RdagentQlibFBWorkspace):
             evaluation_segment = segments.get(evaluation_split)
             if isinstance(evaluation_segment, list) and len(evaluation_segment) == 2:
                 segments["test"] = list(evaluation_segment)
+                # Labels at the last sessions of validation are realized in
+                # the test period; neither early stopping nor the score may
+                # use them.
+                provider = (config.get("qlib_init") or {}).get("provider_uri")
+                calendar = read_calendar(provider)
+                if not calendar:
+                    raise ValueError(
+                        f"Cannot read the trading calendar of {provider!r}; without it "
+                        "mining cannot keep test-period returns out of the validation score"
+                    )
+                end_segments_at_realized_labels(segments, calendar, (evaluation_split, "test"))
                 logger.info(
                     f"Mining evaluation split: {evaluation_split} "
-                    f"{evaluation_segment[0]} to {evaluation_segment[1]}"
+                    f"{segments['test'][0]} to {segments['test'][1]} "
+                    f"(configured end {evaluation_segment[1]})"
                 )
 
             handler = (
@@ -92,11 +109,13 @@ class QlibFBWorkspace(_RdagentQlibFBWorkspace):
                 port_backtest["end_time"] = test_segment[1]
 
             safe_end = clamp_backtest_end_date(config)
+            # Always write: the segment mapping above must reach Qlib. Writing
+            # only after a clamp left Qlib on the template's test segment.
+            config_path.write_text(
+                yaml.safe_dump(config, sort_keys=False, allow_unicode=True),
+                encoding="utf-8",
+            )
             if safe_end:
-                config_path.write_text(
-                    yaml.safe_dump(config, sort_keys=False, allow_unicode=True),
-                    encoding="utf-8",
-                )
                 logger.info(f"Adjusted portfolio backtest end to {safe_end} to preserve Qlib calendar lookahead")
 
         git_dir = self.workspace_path / ".git"

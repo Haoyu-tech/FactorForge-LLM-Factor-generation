@@ -167,6 +167,7 @@ def run_expanding_backtest(
     llm_factor_json: str | Path | None = None,
     llm_config: str | Path | None = None,
     llm_quality_filter: str = "all",
+    run_id: str | None = None,
 ) -> Path:
     import lightgbm as lgb
     from lightgbm import LGBMRegressor
@@ -546,6 +547,9 @@ def run_expanding_backtest(
         },
         "elapsed_seconds": time.time() - started,
     }
+    if run_id:
+        # Lets the caller load this run's file from the shared output folder.
+        result["run_id"] = str(run_id)
     output = output_dir / f"{stem}_backtest_metrics.json"
     output.write_text(json.dumps(result, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     from quantaalpha.backtest.retention import enforce_backtest_retention
@@ -582,6 +586,7 @@ def main() -> None:
     parser.add_argument("--llm-factor-json", help="LLM factor library added to the Kelly 153 factors")
     parser.add_argument("--llm-config", help="Backtest YAML used to evaluate the LLM factors")
     parser.add_argument("--llm-quality-filter", choices=["all", "high", "medium", "low"], default="all")
+    parser.add_argument("--run-id", default=None, help="Recorded in the metrics file for the caller")
     args = parser.parse_args()
     run_expanding_backtest(
         panel_path=args.panel,
@@ -604,6 +609,7 @@ def main() -> None:
         llm_factor_json=args.llm_factor_json,
         llm_config=args.llm_config,
         llm_quality_filter=args.llm_quality_filter,
+        run_id=args.run_id,
     )
 
 

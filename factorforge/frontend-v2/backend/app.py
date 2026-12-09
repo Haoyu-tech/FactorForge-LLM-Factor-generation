@@ -2840,6 +2840,7 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
                     .get("long_short", {})
                     .get("transaction_cost", 0.0005)
                 ),
+                "--run-id", task_id,
             ]
             if req.factorSource == "kelly_llm":
                 # The LLM formulas are evaluated on the daily WRDS Qlib data
@@ -2864,6 +2865,7 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
                 "--model", selected_model,
                 "--retrain-months", str(retrain_months),
                 "--min-train-years", str(min_train_years),
+                "--run-id", task_id,
                 "-v",
             ]
             if req.portfolioOptimization:
@@ -3017,8 +3019,25 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
                     pass
 
 
+def _find_run_metrics_file(output_dir: Path, run_id: str) -> Optional[Path]:
+    """The metrics file in ``output_dir`` that the run ``run_id`` wrote, if any.
+
+    Every backtest writes into the same folder, so the newest file there can
+    belong to another run. Each run records its id inside its own file.
+    """
+    for path in sorted(output_dir.glob("*_backtest_metrics.json"),
+                       key=lambda item: item.stat().st_mtime, reverse=True):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                if json.load(handle).get("run_id") == run_id:
+                    return path
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
 def _load_backtest_results(task: Dict[str, Any]):
-    """Try to load backtest result metrics from the output directory."""
+    """Load the metrics this task's backtest wrote into the output directory."""
     try:
         config_path = task.get("config", {}).get("configPath") or str(
             PROJECT_ROOT / "configs" / "backtest.yaml"
@@ -3032,13 +3051,10 @@ def _load_backtest_results(task: Dict[str, Any]):
         output_dir = Path(output_dir_raw)
         if not output_dir.is_absolute():
             output_dir = PROJECT_ROOT / output_dir
-        output_dir_str = str(output_dir)
-
-        # Look for most recent metrics JSON
-        metrics_files = sorted(
-            glob.glob(os.path.join(output_dir_str, "*_backtest_metrics.json")),
-            key=os.path.getmtime, reverse=True,
-        )
+        metrics_path = _find_run_metrics_file(output_dir, str(task.get("taskId")))
+        if metrics_path is None:
+            print(f"No backtest metrics file for run {task.get('taskId')} in {output_dir}")
+        metrics_files = [str(metrics_path)] if metrics_path is not None else []
         if metrics_files:
             with open(metrics_files[0], "r") as f:
                 metrics_data = json.load(f)

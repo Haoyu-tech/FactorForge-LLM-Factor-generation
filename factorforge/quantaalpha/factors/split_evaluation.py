@@ -21,6 +21,7 @@ from quantaalpha.backtest.long_short_analytics import calculate_industry_aware_a
 from quantaalpha.factors.signal_cache import (
     formula_revision,
     h5_is_current,
+    resolve_store,
     scope_from_env,
     signal_cache_path,
     store_and_market,
@@ -37,7 +38,8 @@ SPLIT_ENV = {
 
 # Bump when the evaluation method itself changes (label, analytics, eligibility
 # rules) so every saved split result is recomputed once.
-SPLIT_EVALUATION_VERSION = "1"
+# 2: a split is scored only on returns realized inside it; US uses ret_total.
+SPLIT_EVALUATION_VERSION = "2"
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
@@ -56,10 +58,11 @@ def split_settings(env: dict[str, str], project_root: str | Path | None = None) 
     Values are parsed exactly as ``evaluate_factor_split`` parses them, so a
     default and the same value written out ("0.1" vs "0.10") give one key.
     """
-    from quantaalpha.market.profile import get_market_profile
+    from quantaalpha.market.profile import get_market_profile, realized_return_expression
 
     env = dict(env)
     profile = get_market_profile(env)
+    provider, _ = store_and_market(env)
 
     def flag(key: str, default: str) -> bool:
         return str(env.get(key, default)).lower() in _TRUE_VALUES
@@ -70,6 +73,10 @@ def split_settings(env: dict[str, str], project_root: str | Path | None = None) 
         # Store path, universe and store build, as the signal cache uses.
         "scope": scope_from_env(env, project_root),
         "mode": profile.mode,
+        # Adding ret_total to a store does not change its build id.
+        "label": realized_return_expression(
+            profile, resolve_store(provider, project_root) if provider else None
+        ),
         "frequencies": _split_frequencies(env),
         "quantile": float(env.get("LONG_SHORT_QUANTILE", "0.1")),
         "minPositions": int(env.get("LONG_SHORT_MIN_POSITIONS", "20")),
@@ -424,18 +431,28 @@ def evaluate_factor_split(
 
     instruments = D.instruments(profile.instrument)
     market_fields = profile.qlib_classification_fields + eligibility_fields(profile)
-    label_expression = "Ref($close, -2) / Ref($close, -1) - 1"
+    label_expression = settings["label"]
+    # The label at t is realized two sessions later. Signals on the split's
+    # last two sessions would be scored on returns from after the split (for
+    # validation, from the test period), so they are not scored.
+    from quantaalpha.backtest.calendar_guard import last_labelled_signal_date, read_calendar
+    calendar = read_calendar(resolve_store(provider, project_root))
+    if not calendar:
+        raise ValueError(f"无法读取交易日历: {provider}/calendars/day.txt")
+    label_end = last_labelled_signal_date(end, calendar)
+    if label_end < str(start):
+        raise ValueError(f"{split} 区间短于标签期限（2 个交易日）")
     fields = [label_expression, *market_fields]
-    frame = D.features(instruments, fields, start_time=start, end_time=end, freq="day")
+    frame = D.features(instruments, fields, start_time=start, end_time=label_end, freq="day")
     if frame.empty:
         raise ValueError(f"{split} 区间没有可用的 {profile.name} 数据")
     frame.columns = ["label", *[field[1:] for field in market_fields]]
     # Held names keep earning returns after they leave the universe.
-    held = load_held_returns(D, profile.instrument, label_expression, start, end)
+    held = load_held_returns(D, profile.instrument, label_expression, start, label_end)
     realized = held.iloc[:, 0] if not held.empty else frame["label"]
     signal = _signal_from_factor(factor, project_root, env)
     dates = signal.index.get_level_values("datetime")
-    signal = signal[(dates >= pd.Timestamp(start)) & (dates <= pd.Timestamp(end))]
+    signal = signal[(dates >= pd.Timestamp(start)) & (dates <= pd.Timestamp(label_end))]
     signal = apply_market_eligibility(signal, frame, env)
     if signal.dropna().empty:
         raise ValueError(f"该因子在 {split} 区间没有可用信号")
@@ -488,6 +505,7 @@ def evaluate_factor_split(
         "split": split,
         "startDate": start,
         "endDate": end,
+        "lastScoredDate": label_end,
         "metrics": _json_metrics(metrics),
         "formulaRevision": revision,
         "settingsKey": settings_key,

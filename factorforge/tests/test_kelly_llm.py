@@ -106,8 +106,10 @@ def test_kelly_runner_trains_on_kelly_plus_llm_factors(tmp_path, monkeypatch):
         train_start="1990-01-01", train_end="2005-12-31", valid_start="2006-01-01",
         valid_end="2009-12-31", test_start="2010-01-01", test_end="2012-12-31",
         portfolio_mode="long_short", llm_factor_json="lib.json", llm_config="cfg.yaml",
+        run_id="task-k",
     )
     result = json.loads(output.read_text())
+    assert result["run_id"] == "task-k"
     assert output.name.startswith("kelly_jkp_llm_expanding_")
     assert result["factor_source"] == "kelly_llm"
     llm = result["metrics"]["llm_factors"]

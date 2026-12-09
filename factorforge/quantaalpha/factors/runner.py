@@ -33,9 +33,26 @@ def _mining_evaluation_window():
 
     Validation is the safe default. Test is reserved for a frozen final
     evaluation and must not be used by the evolutionary loop.
+
+    The window ends at the last signal date whose label is realized by the
+    validation end. A signal on the validation end itself is scored on the
+    return two sessions later, which belongs to the test period.
     """
+    from quantaalpha.backtest.calendar_guard import last_labelled_signal_date, read_calendar
+
     split = mining_evaluation_split()
-    return split, os.environ.get("VALID_START_DATE"), os.environ.get("VALID_END_DATE")
+    start, end = os.environ.get("VALID_START_DATE"), os.environ.get("VALID_END_DATE")
+    provider = os.environ.get("QLIB_DATA_DIR")
+    calendar = read_calendar(provider)
+    if not calendar:
+        raise ValueError(
+            f"Cannot read the trading calendar of QLIB_DATA_DIR={provider!r}; without it "
+            "mining cannot keep test-period returns out of the validation score"
+        )
+    label_end = last_labelled_signal_date(end, calendar)
+    if label_end < str(start):
+        raise ValueError(f"Validation window {start} to {end} is shorter than the label horizon")
+    return split, start, label_end
 
 
 # class QlibFactorExpWorkspace:
@@ -221,14 +238,14 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
             from qlib.data import D
             from quantaalpha.market.profile import (
                 apply_market_eligibility, eligibility_fields, get_market_profile, qlib_region,
-                load_held_returns,
+                load_held_returns, realized_return_expression,
             )
 
             profile = get_market_profile()
             provider_uri = os.environ.get("QLIB_DATA_DIR")
             qlib.init(provider_uri=provider_uri, region=qlib_region(profile))
             instruments = D.instruments(profile.instrument)
-            label_expression = "Ref($close, -2) / Ref($close, -1) - 1"
+            label_expression = realized_return_expression(profile, provider_uri)
             evaluation_split, evaluation_start, evaluation_end = _mining_evaluation_window()
             # Held names keep earning returns after leaving the universe.
             realized_frame = load_held_returns(
@@ -364,18 +381,23 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
                 from qlib.data import D
                 from quantaalpha.market.profile import (
                     apply_market_eligibility, eligibility_fields, get_market_profile,
-                    load_held_returns,
+                    load_held_returns, realized_return_expression,
                 )
                 profile = get_market_profile()
                 instruments = D.instruments(profile.instrument)
                 # label.pkl stops at each name's universe exit; held names
                 # keep earning returns until the next rebalance.
                 held = load_held_returns(
-                    D, profile.instrument, "Ref($close, -2) / Ref($close, -1) - 1",
+                    D, profile.instrument,
+                    realized_return_expression(profile, os.environ.get("QLIB_DATA_DIR")),
                     evaluation_start, evaluation_end,
                 )
                 if not held.empty:
                     realized = held.iloc[:, 0].rename("label")
+                else:
+                    # Qlib's label.pkl runs to the end of its segment.
+                    realized_dates = realized.index.get_level_values("datetime")
+                    realized = realized[pd.to_datetime(realized_dates) <= pd.Timestamp(evaluation_end)]
                 market_fields = profile.qlib_classification_fields + eligibility_fields(profile)
                 industry_frame = D.features(
                     instruments, market_fields, start_time=evaluation_start,
