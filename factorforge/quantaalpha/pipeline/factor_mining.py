@@ -112,6 +112,21 @@ def _run_branch(
     model_loop.run(step_n=step_n, stop_event=None)
 
 
+def quality_gate_settings(run_cfg: Any) -> dict[str, Any]:
+    """The run's quality-gate settings, with its factor limits for every round.
+
+    The limits (``factor.complexity`` and ``factor.factors_per_hypothesis``)
+    travel inside this dict because it already reaches every loop, including
+    those in parallel worker processes.
+    """
+    from quantaalpha.factors.limits import FactorLimits
+
+    run_cfg = run_cfg if isinstance(run_cfg, dict) else {}
+    settings = dict(run_cfg.get("quality_gate") or {})
+    settings["factor_limits"] = FactorLimits.from_run_config(run_cfg).to_dict()
+    return settings
+
+
 def _planning_direction(task: dict[str, Any], directions: list[str]) -> str | None:
     """The planning direction text a task explores.
 
@@ -665,7 +680,7 @@ def main(path=None, step_n=100, direction=None, stop_event=None, config_path=Non
         planning_cfg = (run_cfg.get("planning") or {}) if isinstance(run_cfg, dict) else {}
         exec_cfg = (run_cfg.get("execution") or {}) if isinstance(run_cfg, dict) else {}
         evolution_cfg = (run_cfg.get("evolution") or {}) if isinstance(run_cfg, dict) else {}
-        quality_gate_cfg = (run_cfg.get("quality_gate") or {}) if isinstance(run_cfg, dict) else {}
+        quality_gate_cfg = quality_gate_settings(run_cfg)
         # Admission-test and archive settings, for this process and its workers.
         from quantaalpha.pipeline import admission_step
         admission_step.publish_config(run_cfg if isinstance(run_cfg, dict) else {})

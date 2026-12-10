@@ -44,7 +44,7 @@ FIELD_DESCRIPTIONS = {
     "factor": "price adjustment factor", "change": "close-to-close return",
     "ret_total": "total return including dividends (CRSP RET)",
     "delist_return": "CRSP delisting return on the delisting date",
-    "return": "close-to-close return",
+    "return": "daily return from the split-adjusted close, $close / DELAY($close, 1) - 1 (excludes dividends)",
     # US Compustat quarterly, point in time from rdq
     "atq": "total assets (quarterly)", "saleq": "sales (quarterly)", "niq": "net income (quarterly)",
     "ceqq": "common (book) equity (quarterly)", "invtq": "inventories", "rectq": "receivables",

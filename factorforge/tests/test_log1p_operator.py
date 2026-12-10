@@ -46,5 +46,7 @@ def test_log1p_and_log_differ_inside_an_expression():
 
 
 def test_log1p_does_not_trigger_the_log_cache_revision():
-    assert formula_revision("LOG1P($return)") == ""
+    # LOG1P($return) carries the $return revision, never the LOG one.
+    assert "log-natural-v1" not in formula_revision("LOG1P($return)")
+    assert formula_revision("LOG1P($close)") == ""
     assert formula_revision("LOG($close)") != ""

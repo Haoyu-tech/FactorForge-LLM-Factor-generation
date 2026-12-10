@@ -22,6 +22,8 @@ from quantaalpha.data.wrds_adapter import (
     FUNDAMENTAL_TIMING_FIELDS,
 )
 from quantaalpha.data.ibes_adapter import IBES_FIELDS
+from quantaalpha.factors.limits import FactorLimits
+from quantaalpha.factors.mining_fields import expression_fields_text, mining_fields
 
 DEFAULT_HISTORY_LIMIT = 6
 MIN_HISTORY_LIMIT = 1
@@ -53,6 +55,26 @@ def active_fundamental_fields(market_mode: str) -> tuple[str, ...]:
 
 def uses_fundamental_field(expr, fundamental_fields) -> bool:
     return any(field in str(expr).lower() for field in fundamental_fields)
+
+
+FUNDAMENTAL_DIRECTION_TERMS = (
+    "基本面", "财务", "盈利", "利润", "营运资本", "资产增长", "销售增长",
+    "现金", "杠杆", "投资因子", "应计", "fundamental", "profitability",
+    "working capital", "asset growth", "sales growth", "leverage",
+)
+
+
+def fundamental_task(direction: str) -> bool:
+    """Whether the user's or planner's direction asks for accounting-based factors.
+
+    Pass only that direction. The model's hypothesis and, in evolution rounds,
+    the parents' summaries and feedback use words such as "profitability"
+    (FF5's RMW factor) or "fundamental value" without asking for accounting
+    fields; counting them forced every factor of a price-volume run to carry an
+    accounting field (audit of run exp_20261209_170130).
+    """
+    text = (direction or "").lower()
+    return any(term in text for term in FUNDAMENTAL_DIRECTION_TERMS)
 
 
 def render_hypothesis_and_feedback(prompt_dict, trace: Trace, history_limit: int = DEFAULT_HISTORY_LIMIT) -> str:
@@ -384,14 +406,31 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
         # Initialize consistency checker if enabled
         self.consistency_enabled = consistency_enabled
         self._quality_gate = None
-        
+        self.set_limits(FactorLimits())
+
+    def set_limits(self, limits: FactorLimits) -> None:
+        """Use these limits in the prompt, the regulator and the quality gate."""
+        self.limits = limits
+        self.factor_regulator.symbol_length_threshold = limits.symbol_length
+        self.factor_regulator.base_features_threshold = limits.base_features
+        self.factor_regulator.free_args_ratio_threshold = limits.free_args_ratio
+        self._quality_gate = None  # rebuilt with these limits on next use
+
     @property
     def quality_gate(self):
         """Lazy-load FactorQualityGate."""
         if self._quality_gate is None and self.consistency_enabled:
             try:
-                from quantaalpha.factors.regulator.consistency_checker import FactorQualityGate
+                from quantaalpha.factors.regulator.consistency_checker import (
+                    ComplexityChecker,
+                    FactorQualityGate,
+                )
                 self._quality_gate = FactorQualityGate(
+                    complexity_checker=ComplexityChecker(
+                        symbol_length_threshold=self.limits.symbol_length,
+                        base_features_threshold=self.limits.base_features,
+                        free_args_ratio_threshold=self.limits.free_args_ratio,
+                    ),
                     consistency_enabled=self.consistency_enabled,
                     complexity_enabled=True,
                     redundancy_enabled=True
@@ -445,6 +484,7 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
     def _convert_with_history_limit(self, hypothesis: Hypothesis, trace: Trace, history_limit: int) -> Experiment:
         """Convert with given history limit."""
         context, json_flag = self.prepare_context(hypothesis, trace, history_limit)
+        limits = self.limits
         system_prompt = (
             Environment(undefined=StrictUndefined)
             .from_string(qa_prompt_dict["hypothesis2experiment"]["system_prompt"])
@@ -452,34 +492,40 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                 targets=self.targets,
                 scenario=trace.scen.background, # get_scenario_all_desc(filtered_tag="hypothesis_and_experiment"),
                 experiment_output_format=context["experiment_output_format"],
+                factors_per_hypothesis=limits.factors_per_hypothesis,
+                symbol_length_threshold=limits.symbol_length,
+                base_features_threshold=limits.base_features,
             )
         )
-        user_prompt = (
-            Environment(undefined=StrictUndefined)
-            .from_string(qa_prompt_dict["hypothesis2experiment"]["user_prompt"])
-            .render(
-                targets=self.targets,
-                target_hypothesis=context["target_hypothesis"],
-                hypothesis_and_feedback=context["hypothesis_and_feedback"],
-                function_lib_description=context["function_lib_description"],
-                target_list=context["target_list"],
-                RAG=context["RAG"], 
-                expression_duplication=None
+        # The fields mining can compute a factor from (columns of daily_pv.h5).
+        available_fields = mining_fields()
+        available_fields_text = expression_fields_text(available_fields)
+
+        def render_user_prompt(expression_duplication=None):
+            return (
+                Environment(undefined=StrictUndefined)
+                .from_string(qa_prompt_dict["hypothesis2experiment"]["user_prompt"])
+                .render(
+                    targets=self.targets,
+                    target_hypothesis=context["target_hypothesis"],
+                    hypothesis_and_feedback=context["hypothesis_and_feedback"],
+                    available_fields=available_fields_text,
+                    function_lib_description=context["function_lib_description"],
+                    target_list=context["target_list"],
+                    RAG=context["RAG"],
+                    expression_duplication=expression_duplication,
+                )
             )
+
+        user_prompt = render_user_prompt()
+
+        # Only accounting fields mining can compute; with none, the check is moot.
+        fundamental_fields = tuple(
+            field for field in active_fundamental_fields(os.environ.get("MARKET_MODE", "us"))
+            if field in available_fields
         )
-        
-        direction_text = (
-            str(getattr(self, "research_direction", "")) + " "
-            + str(context.get("target_hypothesis", ""))
-        ).lower()
-        fundamental_direction_terms = (
-            "基本面", "财务", "盈利", "利润", "营运资本", "资产增长", "销售增长",
-            "现金", "杠杆", "投资因子", "应计", "fundamental", "profitability",
-            "working capital", "asset growth", "sales growth", "leverage",
-        )
-        fundamental_fields = active_fundamental_fields(os.environ.get("MARKET_MODE", "us"))
-        requires_fundamental_field = any(
-            term in direction_text for term in fundamental_direction_terms
+        requires_fundamental_field = bool(fundamental_fields) and fundamental_task(
+            str(getattr(self, "research_direction", ""))
         )
 
         # Detect duplicated sub-expressions
@@ -532,19 +578,7 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                         "Do not substitute price, return, or volume proxies for the requested fundamentals."
                     )
                     expression_duplication_prompt = direction_feedback
-                    user_prompt = (
-                        Environment(undefined=StrictUndefined)
-                        .from_string(qa_prompt_dict["hypothesis2experiment"]["user_prompt"])
-                        .render(
-                            targets=self.targets,
-                            target_hypothesis=context["target_hypothesis"],
-                            hypothesis_and_feedback=context["hypothesis_and_feedback"],
-                            function_lib_description=context["function_lib_description"],
-                            target_list=context["target_list"],
-                            RAG=context["RAG"],
-                            expression_duplication=direction_feedback,
-                        )
-                    )
+                    user_prompt = render_user_prompt(direction_feedback)
                     # Reject only this factor. Other factors in the same model
                     # response may still satisfy the requested direction.
                     continue
@@ -566,19 +600,7 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                         "use an equal-weight sum of cross-sectional ranks such as RANK(A) + RANK(B)."
                     )
                     expression_duplication_prompt = blend_feedback
-                    user_prompt = (
-                        Environment(undefined=StrictUndefined)
-                        .from_string(qa_prompt_dict["hypothesis2experiment"]["user_prompt"])
-                        .render(
-                            targets=self.targets,
-                            target_hypothesis=context["target_hypothesis"],
-                            hypothesis_and_feedback=context["hypothesis_and_feedback"],
-                            function_lib_description=context["function_lib_description"],
-                            target_list=context["target_list"],
-                            RAG=context["RAG"],
-                            expression_duplication=blend_feedback,
-                        )
-                    )
+                    user_prompt = render_user_prompt(blend_feedback)
                     continue
 
                 # Check if expression is parsable
@@ -658,32 +680,28 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                             symbol_length=symbol_length,
                             symbol_length_threshold=symbol_length_threshold,
                             num_base_features=num_base_features,
-                            base_features_threshold=base_features_threshold
+                            base_features_threshold=base_features_threshold,
+                            free_args_ratio_threshold=self.factor_regulator.free_args_ratio_threshold,
                             )
                         )
-                    
+
                     if expression_duplication_prompt is not None:
                         expression_duplication_prompt = '\n\n'.join([expression_duplication_prompt, feedback_item])
                     else:
                         expression_duplication_prompt = feedback_item
-                    
-                    user_prompt = (
-                        Environment(undefined=StrictUndefined)
-                        .from_string(qa_prompt_dict["hypothesis2experiment"]["user_prompt"])
-                        .render(
-                            targets=self.targets,
-                            target_hypothesis=context["target_hypothesis"],
-                            hypothesis_and_feedback=context["hypothesis_and_feedback"],
-                            function_lib_description=context["function_lib_description"],
-                            target_list=context["target_list"],
-                            RAG=context["RAG"], 
-                            expression_duplication=expression_duplication_prompt
-                        )
-                    )
+
+                    user_prompt = render_user_prompt(expression_duplication_prompt)
                     break
                 else:
                     proposed_names.append(factor_name)
                     proposed_exprs.append(expr)
+
+            # Keep the configured number of factors. The rest passed the gate
+            # but are never evaluated; like gate rejections, each is a trial.
+            keep = limits.factors_per_hypothesis
+            for factor_name, expr in zip(proposed_names[keep:], proposed_exprs[keep:]):
+                reject(f"beyond factors_per_hypothesis ({keep})")
+            proposed_names, proposed_exprs = proposed_names[:keep], proposed_exprs[:keep]
 
             if rejected:
                 from quantaalpha.pipeline.admission_step import record_gate_rejections

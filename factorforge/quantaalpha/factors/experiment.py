@@ -92,8 +92,11 @@ class QlibAlphaAgentScenario(QlibFactorScenario):
                     "Do not replace missing accounting values with zero. Kelly 153 is catalogued but not unpacked automatically."
                 )
                 from quantaalpha.data.ibes_adapter import FIELD_DESCRIPTIONS as IBES_DESCRIPTIONS
-                from quantaalpha.research.data_feasibility import store_fields
-                ibes_present = [f for f in IBES_DESCRIPTIONS if f in set(store_fields(os.environ.get("QLIB_DATA_DIR")))]
+                from quantaalpha.factors.mining_fields import mining_fields
+                # Only fields the mining data file has: a store field that
+                # daily_pv.h5 lacks cannot be computed by a mined factor.
+                available = set(mining_fields())
+                ibes_present = [f for f in IBES_DESCRIPTIONS if f"${f}" in available]
                 if ibes_present:
                     self._background += (
                         "\nIBES analyst fields (linked to PERMNO by CUSIP; each value is usable from the trading "

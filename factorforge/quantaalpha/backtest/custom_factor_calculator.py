@@ -88,12 +88,12 @@ class CustomFactorCalculator:
         df = self._raw_data_df.copy()
         
         if '$return' not in df.columns:
-            if '$ret_total' in df.columns:
-                df['$return'] = df['$ret_total']
-            else:
-                df['$return'] = df.groupby('instrument')['$close'].transform(
-                    lambda x: x / x.shift(1) - 1
-                )
+            # The split-adjusted close-to-close return, as in the mining data
+            # (data_template/generate.py), even when $ret_total is loaded: a
+            # factor must see the same $return in a backtest as when mined.
+            df['$return'] = df.groupby('instrument')['$close'].transform(
+                lambda x: x / x.shift(1) - 1
+            )
         
         if df.index.duplicated().any():
             dup_count = df.index.duplicated().sum()
@@ -711,8 +711,6 @@ def get_qlib_stock_data(
     # fields can be numerous and the full S&P 500 daily panel has millions of
     # rows, so eagerly loading every available field wastes several GB.
     base_fields = {'$open', '$high', '$low', '$close', '$volume'}
-    if region == 'us':
-        base_fields.add('$ret_total')
     requested_fields = set(required_fields or set())
     requested_fields.discard('$return')  # derived below from adjusted close
     fields = sorted(base_fields | requested_fields)

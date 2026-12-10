@@ -204,10 +204,12 @@ quality_gate:
 # Controls factor proposal and expression generation
 # ============================================================
 factor:
-  # Number of factors to generate per hypothesis
+  # Number of factors to generate per hypothesis. The prompt asks for this many and
+  # construction keeps only the first this-many valid ones. The web UI overrides it per run.
   factors_per_hypothesis: 1
 
-  # Complexity constraints (important for preventing overfitting; keep symbol length under ~250)
+  # Complexity limits. The construction prompt states them, the construction check rejects
+  # expressions over them, and the feedback step warns against them (quantaalpha/factors/limits.py).
   complexity:
     symbol_length_threshold: 200
     base_features_threshold: 5

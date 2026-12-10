@@ -62,7 +62,7 @@ class FactorRegulator(Evaluator):
 
     def __init__(self, factor_zoo_path: str = None, duplication_threshold: int = 8,
                  symbol_length_threshold: int = 300, base_features_threshold: int = 6,
-                 duplication_share_threshold: float = 0.9):
+                 duplication_share_threshold: float = 0.9, free_args_ratio_threshold: float = 0.5):
         """
         Initialize the FactorRegulator with a reference to the factor zoo.
 
@@ -90,6 +90,7 @@ class FactorRegulator(Evaluator):
             self._skeletons.setdefault(skeleton(expression), expression)
         self.symbol_length_threshold = symbol_length_threshold
         self.base_features_threshold = base_features_threshold
+        self.free_args_ratio_threshold = free_args_ratio_threshold
         self.new_factors = []
 
 
@@ -239,10 +240,9 @@ class FactorRegulator(Evaluator):
             logger.warning(f"Invalid ratio detected: free_args_ratio={free_args_ratio}, unique_vars_ratio={unique_vars_ratio}")
             return False
 
-        # Condition 2: Ensure the ratio of num_free_args to total nodes is not too high using -log(1 - ratio)
-        # -log(1 - x) increases as x increases, so we set a threshold (e.g., -log(1 - 0.5) ≈ 0.693)
-        # This ensures the ratio is not too high (e.g., x < 0.5)
-        cond2 = -np.log(1 - free_args_ratio) < 0.693  # Threshold for x < 0.5
+        # Condition 2: numeric constants must be under the configured share of the
+        # nodes (factor.complexity.free_args_ratio_threshold; was a fixed 0.5).
+        cond2 = free_args_ratio < self.free_args_ratio_threshold
 
         # Condition 3: Ensure the ratio of num_unique_vars to total nodes is not too high using -log(1 - ratio)
         cond3 = -np.log(1 - unique_vars_ratio) < 0.693  # Threshold for x < 0.5

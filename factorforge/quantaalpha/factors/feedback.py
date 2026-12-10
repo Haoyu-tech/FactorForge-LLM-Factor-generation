@@ -6,6 +6,7 @@ from jinja2 import Environment, StrictUndefined
 
 from quantaalpha.core.experiment import Experiment
 from quantaalpha.core.prompts import Prompts
+from quantaalpha.factors.limits import FactorLimits
 from quantaalpha.core.proposal import (
     Hypothesis,
     HypothesisExperiment2Feedback,
@@ -35,6 +36,24 @@ def _build_factor_feedback(response_json: dict) -> HypothesisFeedback:
 
 base_feedback_prompts = Prompts(file_path=Path(__file__).parent / "prompts" / "prompts.yaml")
 DIRNAME = Path(__file__).absolute().resolve().parent
+
+
+def _limits(summarizer) -> FactorLimits:
+    """The run's factor limits (set by the loop); the defaults outside a run."""
+    return getattr(summarizer, "limits", None) or FactorLimits()
+
+
+def _feedback_system_prompt(prompts, scen, limits: FactorLimits) -> str:
+    return (
+        Environment(undefined=StrictUndefined)
+        .from_string(prompts["factor_feedback_generation"]["system"])
+        .render(
+            scenario=scen.get_scenario_all_desc(),
+            symbol_length_threshold=limits.symbol_length,
+            base_features_threshold=limits.base_features,
+            free_args_percent=f"{limits.free_args_ratio * 100:.0f}",
+        )
+    )
 
 
 def _important_metric_names(index) -> list[str]:
@@ -157,11 +176,7 @@ class QlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Feedback):
         combined_result = process_results(current_result, sota_result)
 
         # Generate the system prompt
-        sys_prompt = (
-            Environment(undefined=StrictUndefined)
-            .from_string(base_feedback_prompts["factor_feedback_generation"]["system"])
-            .render(scenario=self.scen.get_scenario_all_desc())
-        )
+        sys_prompt = _feedback_system_prompt(base_feedback_prompts, self.scen, _limits(self))
 
         # Generate the user prompt
         usr_prompt = (
@@ -237,12 +252,12 @@ class AlphaAgentQlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Fee
 
         # Extract complexity information by directly calculating from factor expressions
         # Import complexity calculation functions
+        limits = _limits(self)
         try:
             from quantaalpha.factors.coder.factor_ast import (
                 calculate_symbol_length, count_base_features
             )
-            from quantaalpha.factors.coder.config import FACTOR_COSTEER_SETTINGS
-            
+
             for idx, task_detail in enumerate(tasks_factors):
                 if idx < len(exp.sub_tasks):
                     task = exp.sub_tasks[idx]
@@ -251,7 +266,7 @@ class AlphaAgentQlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Fee
                         complexity_warnings = []
                         # Calculate symbol length
                         symbol_length = calculate_symbol_length(factor_expr)
-                        symbol_length_threshold = getattr(FACTOR_COSTEER_SETTINGS, 'symbol_length_threshold', 300)
+                        symbol_length_threshold = limits.symbol_length
                         if symbol_length > symbol_length_threshold:
                             complexity_warnings.append(
                                 f"Symbol Length (SL) Check Failed: Symbol length ({symbol_length}) exceeds threshold ({symbol_length_threshold}). "
@@ -260,7 +275,7 @@ class AlphaAgentQlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Fee
                         
                         # Calculate base features count
                         num_base_features = count_base_features(factor_expr)
-                        base_features_threshold = getattr(FACTOR_COSTEER_SETTINGS, 'base_features_threshold', 6)
+                        base_features_threshold = limits.base_features
                         if num_base_features > base_features_threshold:
                             complexity_warnings.append(
                                 f"Base Features Count (ER) Check Failed: Number of base features ({num_base_features}) exceeds threshold ({base_features_threshold}). "
@@ -276,11 +291,7 @@ class AlphaAgentQlibFactorHypothesisExperiment2Feedback(HypothesisExperiment2Fee
         combined_result = process_results(current_result, sota_result)
 
         # Generate the system prompt
-        sys_prompt = (
-            Environment(undefined=StrictUndefined)
-            .from_string(qa_feedback_prompts["factor_feedback_generation"]["system"])
-            .render(scenario=self.scen.get_scenario_all_desc())
-        )
+        sys_prompt = _feedback_system_prompt(qa_feedback_prompts, self.scen, limits)
 
         # Generate the user prompt
         usr_prompt = (

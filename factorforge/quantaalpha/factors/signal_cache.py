@@ -34,8 +34,19 @@ SCOPE_SEPARATOR = "__"
 
 
 def formula_revision(expression: str) -> str:
-    """Version only expressions affected by changes to an operator."""
-    return "log-natural-v1" if re.search(r"\bLOG\s*\(", expression or "", re.IGNORECASE) else ""
+    """Version only expressions affected by changes to an operator or field.
+
+    ``log-natural-v1``: LOG became the natural log. ``return-close-v1``: backtests
+    used to read ``$return`` as ``$ret_total`` while mining used the close-to-close
+    return; values cached under the old reading must be recomputed.
+    """
+    expression = expression or ""
+    revisions = []
+    if re.search(r"\bLOG\s*\(", expression, re.IGNORECASE):
+        revisions.append("log-natural-v1")
+    if re.search(r"\$return(?![A-Za-z0-9_])", expression):
+        revisions.append("return-close-v1")
+    return "+".join(revisions)
 
 
 def expression_key(expression: str) -> str:

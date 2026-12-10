@@ -117,24 +117,16 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
             self.factor_constructor: Hypothesis2Experiment = import_class(PROP_SETTING.hypothesis2experiment)(
                 consistency_enabled=consistency_enabled
             )
-            # Preserve the user's/planner's direction for deterministic expression checks.
-            self.factor_constructor.research_direction = effective_direction or ""
-            # Which rounds reject unequal fixed-weight blends: off | crossover | all.
-            self.factor_constructor.evolution_phase = evolution_phase
-            self.factor_constructor.weighted_blend_check = str(
-                self.quality_gate_config.get("weighted_blend_check", "crossover")
-            ).lower()
-            # Lets the quality gate record the candidates it rejects in the trial ledger.
-            self.factor_constructor.trial_context = self._trial_context()
+            self.summarizer: HypothesisExperiment2Feedback = import_class(PROP_SETTING.summarizer)(scen)
+            self._configure_round(self.factor_constructor, self.summarizer, potential_direction)
             logger.log_object(self.factor_constructor, tag="experiment generation")
 
             self.coder: Developer = import_class(PROP_SETTING.coder)(scen)
             logger.log_object(self.coder, tag="coder")
-            
+
             self.runner: Developer = import_class(PROP_SETTING.runner)(scen)
             logger.log_object(self.runner, tag="runner")
 
-            self.summarizer: HypothesisExperiment2Feedback = import_class(PROP_SETTING.summarizer)(scen)
             logger.log_object(self.summarizer, tag="summarizer")
             self.trace = Trace(scen=scen)
             
@@ -147,8 +139,36 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
         """Load existing session."""
         instance = super().load(path)
         instance.use_local = use_local
+        # A pickled session skips __init__; give it the current direction check and limits.
+        instance._configure_round(
+            instance.factor_constructor, instance.summarizer, getattr(instance, "potential_direction", "")
+        )
         logger.info(f"Loaded AlphaAgentLoop, backtest in {'local' if use_local else 'Docker'}")
         return instance
+
+    def _configure_round(self, constructor, summarizer, potential_direction) -> None:
+        """Set up the round's factor construction and feedback.
+
+        The direction check gets the user's or planner's direction only. The
+        parent summary goes to the hypothesis generator, but its words (a
+        parent's "fundamental value", a parent's accounting field) are not the
+        research task and must not force accounting fields into the factors.
+        """
+        from quantaalpha.factors.limits import FactorLimits
+
+        constructor.research_direction = potential_direction or ""
+        # Which rounds reject unequal fixed-weight blends: off | crossover | all.
+        constructor.evolution_phase = self.evolution_phase
+        constructor.weighted_blend_check = str(
+            self.quality_gate_config.get("weighted_blend_check", "crossover")
+        ).lower()
+        # Lets the quality gate record the candidates it rejects in the trial ledger.
+        constructor.trial_context = self._trial_context()
+        # The run's limits, the same numbers in the prompts, the checks and the feedback.
+        limits = FactorLimits.from_dict(self.quality_gate_config.get("factor_limits"))
+        if hasattr(constructor, "set_limits"):
+            constructor.set_limits(limits)
+        summarizer.limits = limits
 
     def _trial_context(self) -> dict[str, Any]:
         """Which run, trajectory and round a candidate factor belongs to (trial ledger)."""
