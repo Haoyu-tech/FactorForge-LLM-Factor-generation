@@ -8,6 +8,7 @@ import { FactorRadarChart } from '@/components/FactorRadarChart';
 import { Factor, FactorQuality } from '@/types';
 import { formatNumber, getQualityBadgeClass } from '@/utils';
 import { OPEN_LIBRARY_EVENT, type OpenLibraryDetail } from '@/utils/libraryNavigation';
+import { AdmissionBadge, ArchivePanel } from '@/components/AdmissionPanel';
 import { getFactors, deleteFactors, getFactorCorrelation, FactorCorrelationResponse } from '@/services/api';
 import { FactorDetail } from '@/components/FactorDetail';
 import { factorPageUrl, type MarketMode } from '@/utils/factorPage';
@@ -104,6 +105,7 @@ export const FactorLibraryPage: React.FC = () => {
             quality: (f.quality || 'low') as FactorQuality,
             qualityScore: f.qualityScore ?? 0,
             qualityAssessment: f.qualityAssessment,
+            admission: f.admission ?? null,
             // Prioritize specific metrics from backtest results to match detail view
             ic: (typeof bt['IC'] === 'number' ? bt['IC'] : (f.ic || bt['1day.excess_return_without_cost.information_coefficient'] || 0)),
             icir: (typeof bt['ICIR'] === 'number' ? bt['ICIR'] : (f.icir || bt['1day.excess_return_without_cost.information_coefficient_ir'] || 0)),
@@ -424,6 +426,9 @@ export const FactorLibraryPage: React.FC = () => {
         </Card>
       </div>
 
+      {/* Archive, cumulative trial count and current admission bar for this market and universe */}
+      <ArchivePanel marketMode={marketMode} market={market} refreshKey={factors.length} />
+
       {/* Filters */}
       <Card className="glass">
         <CardContent className="p-4">
@@ -702,6 +707,7 @@ export const FactorLibraryPage: React.FC = () => {
                     <span className="text-xs font-medium text-primary">
                       综合分 {formatNumber(factor.qualityScore ?? 0, 1)}
                     </span>
+                    <AdmissionBadge admission={factor.admission} />
                     {factor.round > 0 && (
                       <span className="text-xs text-muted-foreground">
                         Round {factor.round}

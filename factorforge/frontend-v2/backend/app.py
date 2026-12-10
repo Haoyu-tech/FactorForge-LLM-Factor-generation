@@ -221,6 +221,16 @@ tasks: Dict[str, Dict[str, Any]] = {}
 ws_connections: Dict[str, List[WebSocket]] = {}  # task_id -> list of WS
 
 
+def _is_mining_task(task: Dict[str, Any]) -> bool:
+    """A factor-mining run, as opposed to a backtest, data build or benchmark run.
+
+    Mining tasks are the ones started from a MiningStartRequest, so their
+    config carries a research direction; the frontend's taskSelection.ts uses
+    the same rule.
+    """
+    return task.get("type") != "backtest" and "direction" in (task.get("config") or {})
+
+
 # ========================== Utility Helpers ==========================
 
 def _gen_id() -> str:
@@ -744,7 +754,10 @@ def _prune_stale_factor_split_caches() -> Dict[str, Any]:
             payload = _load_factor_library(str(path))
             scope = _factor_library_scope(path, payload)
             metadata = payload.get("metadata", {})
-            changed = False
+            # Test results saved inside a library by an older version move to the
+            # held-out store, out of the files mining reads.
+            from quantaalpha.factors import held_out_results
+            changed = held_out_results.move_out_of_library(payload, PROJECT_ROOT, path) > 0
             for factor in (payload.get("factors") or {}).values():
                 if not isinstance(factor, dict):
                     continue
@@ -1757,6 +1770,18 @@ async def list_experiments():
     return ApiResponse(success=True, data={"runs": [_overlay_live_task(run) for run in runs]})
 
 
+@app.get("/api/v1/archive", response_model=ApiResponse)
+async def get_factor_archive(
+    marketMode: str = Query("us", pattern="^(us|cn|crypto)$"),
+    market: str = Query("sp500", pattern=MARKET_PATTERN),
+):
+    """The factor archive, trial count and current admission bar of a market and universe."""
+    from quantaalpha.utils.run_history import archive_report
+
+    reports = await asyncio.to_thread(archive_report, PROJECT_ROOT / "data", marketMode, market)
+    return ApiResponse(success=True, data={"marketMode": marketMode, "market": market, "scopes": reports})
+
+
 @app.get("/api/v1/experiments/{experiment_id}", response_model=ApiResponse)
 async def get_experiment(experiment_id: str):
     """One run's record, planned directions, round scores and top factors."""
@@ -1852,6 +1877,11 @@ async def list_tasks():
 
 # ---- Factor library endpoints ----
 
+def _admission_view(block: Any) -> Optional[Dict[str, Any]]:
+    from quantaalpha.backtest.admission import admission_view
+    return admission_view(block) if isinstance(block, dict) else None
+
+
 def _factor_list_entry(
     factor_id: str,
     factor_info: Dict[str, Any],
@@ -1900,6 +1930,8 @@ def _factor_list_entry(
         "factorDescription": factor_info.get("factor_description", ""),
         "factorFormulation": factor_info.get("factor_formulation", ""),
         "llmExplanation": factor_info.get("llm_explanation", {}),
+        # Admission-test result recorded at mining time; None for older factors.
+        "admission": _admission_view(factor_info.get("admission")),
         "quality": q,
         "qualityScore": quality_assessment["score"],
         "qualityAssessment": quality_assessment,
@@ -2335,8 +2367,10 @@ async def get_factor_split_evaluation(
     force: bool = Query(False),
 ):
     """Calculate one split lazily; held-out test is unavailable while mining runs."""
+    # Only a mining run can carry test results into LLM feedback or evolution
+    # selection; a backtest, data build or benchmark run leaves the test open.
     if split == "test" and any(
-        task.get("status") in {"pending", "running"}
+        _is_mining_task(task) and task.get("status") in {"pending", "running"}
         for task in tasks.values()
     ):
         raise HTTPException(
@@ -2366,10 +2400,14 @@ async def get_factor_split_evaluation(
 
     evaluation_env = _split_evaluation_env(library_path, library_payload, factor_info)
 
+    from quantaalpha.factors import held_out_results
     from quantaalpha.factors.signal_cache import formula_revision
     from quantaalpha.factors.split_evaluation import evaluate_factor_split, split_settings_key
     try:
-        cached_result = (factor_info.get("split_results") or {}).get(split) if isinstance(factor_info, dict) else None
+        if split == "test":
+            cached_result = held_out_results.read(PROJECT_ROOT, library_path, factor_id)
+        else:
+            cached_result = (factor_info.get("split_results") or {}).get(split) if isinstance(factor_info, dict) else None
         start_key, end_key = {
             "train": ("TRAIN_START_DATE", "TRAIN_END_DATE"),
             "valid": ("VALID_START_DATE", "VALID_END_DATE"),
@@ -2393,6 +2431,10 @@ async def get_factor_split_evaluation(
             force=force,
             environment=evaluation_env,
         )
+        if split == "test":
+            # Count every look at the held-out period.
+            held_out_results.log_access(PROJECT_ROOT, library_path.name, factor_id,
+                                        cache_hit=cached_before, forced=force)
         return ApiResponse(success=True, data={
             "evaluation": result,
             "cacheHit": cached_before,
@@ -2433,6 +2475,7 @@ def get_factor_detail(
                 info["quality"] = assessment["quality"]
                 info["qualityScore"] = assessment["score"]
                 info["qualityAssessment"] = assessment
+                info["admissionSummary"] = _admission_view(info.get("admission"))
                 return ApiResponse(success=True, data={"factor": info})
         except Exception:
             continue

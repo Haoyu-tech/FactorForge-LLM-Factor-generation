@@ -169,6 +169,8 @@ export interface Factor {
   qualityScore?: number;
   qualityAssessment?: any;
   sourceLibrary?: string;
+  /** Admission-test record from the backend; absent for factors mined before the test existed. */
+  admission?: import('@/services/api').AdmissionView | null;
 
   // Backtest metrics
   ic: number;

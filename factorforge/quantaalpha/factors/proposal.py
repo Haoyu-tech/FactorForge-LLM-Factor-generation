@@ -504,6 +504,12 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                 continue
             proposed_names = []
             proposed_exprs = []
+            # Candidates this response proposed and the gate rejected; each is
+            # one trial in the ledger even though it never reaches a backtest.
+            rejected = []
+
+            def reject(reason):
+                rejected.append({"name": factor_name, "expression": expr, "reason": reason})
             
             for i, factor_name in enumerate(response_dict):
                 factor_data = response_dict.get(factor_name, {})
@@ -515,6 +521,7 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                 variables = factor_data.get("variables", {})
                 
                 if requires_fundamental_field and not uses_fundamental_field(expr, fundamental_fields):
+                    reject("direction: no fundamental field in a fundamental task")
                     logger.warning(
                         f"Direction mismatch: fundamental task produced price-only factor {factor_name}: {expr}"
                     )
@@ -550,6 +557,7 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                     else []
                 )
                 if blends:
+                    reject(f"fixed-weight blend: {blends[0]}")
                     logger.warning(f"Fixed-weight blend in {factor_name}: {blends[0]}")
                     blend_feedback = (
                         f"Weight validation failed for {factor_name}: `{blends[0]}` adds signals with unequal "
@@ -575,11 +583,13 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
 
                 # Check if expression is parsable
                 if not self.factor_regulator.is_parsable(expr):
+                    reject("expression could not be parsed")
                     logger.info(f"Failed to parse expr: {expr}, retrying...")
                     break
                 
                 success, eval_dict = self.factor_regulator.evaluate(expr)
                 if not success:
+                    reject("expression could not be evaluated by the regulator")
                     break
                 
                 # Consistency check (if enabled)
@@ -603,10 +613,12 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                             
                             # Re-check corrected expression
                             if not self.factor_regulator.is_parsable(expr):
+                                reject("corrected expression could not be parsed")
                                 logger.warning(f"Corrected expression could not be parsed: {expr}")
                                 break
                             success, eval_dict = self.factor_regulator.evaluate(expr)
                             if not success:
+                                reject("corrected expression could not be evaluated by the regulator")
                                 break
                         
                         if not passed:
@@ -616,6 +628,7 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                 
                 # If expression has problems, regenerate with feedback
                 if not self.factor_regulator.is_expression_acceptable(eval_dict):
+                    reject("complexity or redundancy: " + str(self.factor_regulator.duplicate_reason(eval_dict) or "limits exceeded"))
                     # Calculate ratios for feedback
                     num_all_nodes = eval_dict['num_all_nodes']
                     free_args_ratio = float(eval_dict['num_free_args']) / float(num_all_nodes) if num_all_nodes > 0 else 0.0
@@ -671,6 +684,10 @@ class AlphaAgentHypothesis2FactorExpression(FactorHypothesis2Experiment):
                 else:
                     proposed_names.append(factor_name)
                     proposed_exprs.append(expr)
+
+            if rejected:
+                from quantaalpha.pipeline.admission_step import record_gate_rejections
+                record_gate_rejections(rejected, getattr(self, "trial_context", None))
 
             # Keep every factor that passed validation in this response. Retry
             # only when the whole batch is unusable; one rejected candidate

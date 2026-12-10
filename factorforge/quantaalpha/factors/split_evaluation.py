@@ -18,6 +18,7 @@ import pandas as pd
 
 from quantaalpha.backtest.asset_pricing import flatten_asset_pricing, regress_asset_pricing
 from quantaalpha.backtest.long_short_analytics import calculate_industry_aware_analytics
+from quantaalpha.factors import held_out_results
 from quantaalpha.factors.signal_cache import (
     formula_revision,
     h5_is_current,
@@ -336,6 +337,25 @@ def _json_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
     return output
 
 
+def _cached_result(factor: dict[str, Any], factor_id: str, split: str,
+                   library_path: str | Path, project_root: str | Path) -> Any:
+    """The saved result of one split: test from the held-out store, others from the library record."""
+    if split == "test":
+        return held_out_results.read(project_root, library_path, factor_id)
+    return (factor.get("split_results") or {}).get(split)
+
+
+def _keep_result(factor: dict[str, Any], factor_id: str, split: str, result: dict[str, Any],
+                 library_path: str | Path, project_root: str | Path) -> None:
+    """Save one split's result. A test result never goes into the library record mining reads."""
+    stored = factor.setdefault("split_results", {})
+    stored.pop("test", None)  # left there by an older version
+    if split == "test":
+        held_out_results.write(project_root, library_path, factor_id, result)
+    else:
+        stored[split] = result
+
+
 def evaluate_factor_split(
     library_path: str | Path,
     factor_id: str,
@@ -357,7 +377,6 @@ def evaluate_factor_split(
     if factor_id not in factors:
         raise KeyError(f"Factor not found: {factor_id}")
     factor = factors[factor_id]
-    stored = factor.setdefault("split_results", {})
     env = dict(os.environ)
     env.update(environment or {})
     start_key, end_key = SPLIT_ENV[split]
@@ -378,7 +397,7 @@ def evaluate_factor_split(
     profile = get_market_profile(env)
     qlib.init(provider_uri=provider, region=qlib_region(profile))
 
-    cached = stored.get(split)
+    cached = _cached_result(factor, factor_id, split, library_path, project_root)
     revision = formula_revision(factor.get("factor_expression", ""))
     settings = split_settings(env, project_root)
     settings_key = split_settings_key(env, project_root)
@@ -515,8 +534,9 @@ def evaluate_factor_split(
         "selectionUse": split == "valid",
         "heldOut": split == "test",
     }
-    stored[split] = result
-    factor.setdefault("statistics_metadata", {})["display_default_split"] = "test"
+    _keep_result(factor, factor_id, split, result, library_path, project_root)
+    # The factor page opens on validation; the test period is opened by hand.
+    factor.setdefault("statistics_metadata", {})["display_default_split"] = "valid"
     _save_library_payload(library_path, payload)
     return {
         **result,

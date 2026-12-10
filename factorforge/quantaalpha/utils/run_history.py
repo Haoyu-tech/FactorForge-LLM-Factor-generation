@@ -81,6 +81,112 @@ def _library_summary(path: Path) -> dict[str, Any] | None:
     return _cached(path, parse)
 
 
+def _ledger_rows(path: Path) -> list[dict[str, Any]]:
+    from quantaalpha.research.trial_ledger import TrialLedger
+    return _cached(path, lambda p: TrialLedger(p).read()) or []
+
+
+def trial_summary(experiment_id: str, data_dir: Path) -> dict[str, Any] | None:
+    """Candidates this run tried, from the trial ledger of its scope.
+
+    ``nextBar`` is the |t| the next candidate on the scope must reach: the
+    Bonferroni bound over the cumulative count plus one, with the alpha and
+    floor of the scope's latest tested trial.
+    """
+    from quantaalpha.backtest.admission import bonferroni_bar
+    from quantaalpha.research.trial_ledger import TrialLedger
+
+    for path in sorted((Path(data_dir) / "ledger").glob("trials_*.jsonl")):
+        rows = _ledger_rows(path)
+        own = [r for r in rows if r.get("experiment_id") == experiment_id]
+        if not own:
+            continue
+        ledger = TrialLedger(path)
+        summary = ledger.summary(experiment_id) if len(own) != len(rows) else None
+        outcomes: dict[str, int] = {}
+        for row in own:
+            outcomes[str(row.get("outcome"))] = outcomes.get(str(row.get("outcome")), 0) + 1
+        cumulative = summary["cumulativeTrials"] if summary else ledger.count()
+        tested = [r for r in rows if r.get("outcome") == "tested" and r.get("alpha")]
+        alpha = float(tested[-1]["alpha"]) if tested else 0.05
+        floor = float(tested[-1].get("t_floor") or 3.0) if tested else 3.0
+        bars = [r["bar"] for r in own if isinstance(r.get("bar"), (int, float))]
+        return {
+            "ledger": path.name,
+            "scope": path.stem[len("trials_"):],
+            "tried": len(own),
+            "tested": outcomes.get("tested", 0),
+            "admitted": sum(1 for r in own if r.get("admitted") is True),
+            "nearPass": sum(1 for r in own if r.get("near_pass") is True),
+            "byOutcome": dict(sorted(outcomes.items())),
+            "firstTrial": min(r["n"] for r in own if "n" in r) if any("n" in r for r in own) else None,
+            "lastTrial": max(r["n"] for r in own if "n" in r) if any("n" in r for r in own) else None,
+            # The bar rose with N during the run; these are the lowest and highest it applied.
+            "barRange": [min(bars), max(bars)] if bars else None,
+            "cumulativeTrials": cumulative,
+            "nextBar": bonferroni_bar(cumulative + 1, alpha, floor),
+            "alpha": alpha,
+            "tFloor": floor,
+        }
+    return None
+
+
+_SCOPE_FILE = re.compile(r"^(?:archive|trials)_(?P<scope>.+_(?P<start>\d{6}|unknown)_(?P<end>\d{6}|unknown))\.jsonl?$")
+
+
+def archive_report(data_dir: Path, market_mode: str, market: str) -> list[dict[str, Any]]:
+    """The factor archive and trial count of every admission sample on one market and universe."""
+    from quantaalpha.backtest.admission import admission_view, bonferroni_bar
+    from quantaalpha.research.factor_archive import FactorArchive
+    from quantaalpha.research.trial_ledger import TrialLedger
+
+    data_dir, prefix = Path(data_dir), f"{market_mode}_{market}_"
+    scopes: dict[str, dict[str, Any]] = {}
+    for folder, kind in (("ledger", "trials"), ("archive", "archive")):
+        for path in sorted((data_dir / folder).glob(f"{kind}_{prefix}*")):
+            match = _SCOPE_FILE.match(path.name)
+            # The universe name may itself contain underscores; the remainder must be the two months.
+            if match and match["scope"] == f"{prefix}{match['start']}_{match['end']}":
+                scopes.setdefault(match["scope"], {"sample": [match["start"], match["end"]]})[kind] = path
+    reports = []
+    for scope, found in sorted(scopes.items()):
+        rows = _ledger_rows(found["trials"]) if "trials" in found else []
+        cumulative = TrialLedger(found["trials"]).count() if "trials" in found else 0
+        tested = [r for r in rows if r.get("outcome") == "tested" and r.get("alpha")]
+        alpha = float(tested[-1]["alpha"]) if tested else 0.05
+        floor = float(tested[-1].get("t_floor") or 3.0) if tested else 3.0
+        next_bar = bonferroni_bar(cumulative + 1, alpha, floor)
+        outcomes: dict[str, int] = {}
+        for row in rows:
+            outcomes[str(row.get("outcome"))] = outcomes.get(str(row.get("outcome")), 0) + 1
+        entries = FactorArchive(found["archive"]).entries() if "archive" in found else []
+        reports.append({
+            "scope": scope,
+            "sample": found["sample"],
+            "cumulativeTrials": cumulative,
+            "byOutcome": dict(sorted(outcomes.items())),
+            "tested": outcomes.get("tested", 0),
+            "admitted": sum(1 for r in rows if r.get("admitted") is True),
+            "nextBar": next_bar,
+            "alpha": alpha,
+            "tFloor": floor,
+            "entries": [{
+                "name": e.get("name"),
+                "expression": e.get("expression"),
+                "hypothesis": e.get("hypothesis"),
+                "description": e.get("description"),
+                "admission": admission_view(e.get("admission")),
+                # Whether the t it was recorded with would clear the bar a new candidate faces today.
+                "clearsNextBar": abs(float((e.get("admission") or {}).get("t_stat") or 0.0)) >= next_bar,
+                "evolutionScore": (e.get("backtest_metrics") or {}).get("evolution_score"),
+                "refined": int(e.get("refined", 0)),
+                "addedAt": e.get("added_at"),
+                "source": e.get("source") or {},
+            } for e in entries],
+        })
+    return reports
+
+
 def find_library(experiment_id: str, record: dict[str, Any] | None, factorlib_dir: Path) -> Path | None:
     """The run's factor library: the recorded suffix, else the default name."""
     suffix = ((record or {}).get("settings") or {}).get("librarySuffix")
@@ -173,6 +279,8 @@ def summarize_run(log_root: Path, factorlib_dir: Path, *, detail: bool = False) 
         } if rounds else None,
         "best": _best_round(rounds) if rounds else None,
         "library": library,
+        # None for runs made before the trial ledger existed.
+        "trials": trial_summary(experiment_id, Path(factorlib_dir).parent),
         "hasResults": bool(rounds) or bool(library and library["factorCount"]),
     }
     if detail:

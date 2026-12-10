@@ -154,6 +154,10 @@ class FactorLibraryManager:
             "exclude_bse": os.environ.get("CN_EXCLUDE_BSE", "false"),
             "new_stock_min_trading_days": os.environ.get("CN_NEW_STOCK_MIN_TRADING_DAYS", "375"),
         }
+        from quantaalpha.research.trial_ledger import admission_scope, scope_key
+        # Which trial ledger counted this library's candidates (data/ledger/).
+        library_metadata["trial_ledger"] = f"trials_{scope_key(admission_scope())}.jsonl"
+        admission_blocks = getattr(experiment, "admission", None) or {}
         backtest_results = self._extract_backtest_results(experiment)
         feedback_dict = self._extract_feedback(feedback)
         sub_tasks = getattr(experiment, "sub_tasks", []) or []
@@ -226,6 +230,9 @@ class FactorLibraryManager:
                     "created_at": datetime.now().isoformat(),
                 },
                 "backtest_results": factor_metrics,
+                # Admission-test result (backtest.admission): status, t, the bar
+                # and N it faced, and its score against the JKP characteristics.
+                "admission": admission_blocks.get(factor_name) or {},
                 "statistics_metadata": {
                     "scope": "single_factor",
                     "evaluation_split": getattr(experiment, "evaluation_split", "validation"),

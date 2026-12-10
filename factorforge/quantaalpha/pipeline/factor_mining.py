@@ -462,7 +462,25 @@ def run_evolution_loop(
     project_root = Path(__file__).resolve().parents[2]
     factorlib_dir = project_root / "data" / "factorlib"
     zoo_path = _prepare_factor_zoo(Path(log_root), factorlib_dir, quality_gate_cfg)
-    if seed_count > 0:
+
+    # Build on the scope's factor archive: its entries are crossover elites and
+    # are refined in every mutation round. With no archive yet (or the archive
+    # switched off) the run falls back to the best trajectories of earlier runs.
+    from quantaalpha.pipeline import admission_step
+    admission_cfg, archive_cfg = admission_step.settings()
+    archive_entries = 0
+    if admission_cfg["enabled"] and archive_cfg["enabled"]:
+        try:
+            archive_entries = controller.attach_archive(
+                admission_step.open_archive(), refine_per_round=int(archive_cfg["refine_per_round"]),
+            )
+            logger.info(
+                f"Factor archive: {archive_entries} entries loaded; up to "
+                f"{archive_cfg['refine_per_round']} refined per mutation round"
+            )
+        except Exception as error:  # the archive is an aid; never block a run
+            logger.warning(f"Could not load the factor archive: {error}")
+    if seed_count > 0 and archive_entries == 0:
         from quantaalpha.pipeline.evolution.seeds import load_seed_trajectories
         try:
             controller.add_seed_trajectories(load_seed_trajectories(
@@ -648,6 +666,9 @@ def main(path=None, step_n=100, direction=None, stop_event=None, config_path=Non
         exec_cfg = (run_cfg.get("execution") or {}) if isinstance(run_cfg, dict) else {}
         evolution_cfg = (run_cfg.get("evolution") or {}) if isinstance(run_cfg, dict) else {}
         quality_gate_cfg = (run_cfg.get("quality_gate") or {}) if isinstance(run_cfg, dict) else {}
+        # Admission-test and archive settings, for this process and its workers.
+        from quantaalpha.pipeline import admission_step
+        admission_step.publish_config(run_cfg if isinstance(run_cfg, dict) else {})
 
         if evolution_mode is not None:
             use_evolution = evolution_mode

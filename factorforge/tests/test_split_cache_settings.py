@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from quantaalpha.factors import split_evaluation
+from quantaalpha.factors import held_out_results, split_evaluation
 from quantaalpha.factors.signal_cache import formula_revision
 from quantaalpha.factors.split_evaluation import evaluate_factor_split, split_settings, split_settings_key
 
@@ -54,10 +54,12 @@ def _library(tmp_path, cached_result, benchmark_scope=None):
         benchmark["scope"] = benchmark_scope
     payload = {
         "metadata": {"benchmark_curves": {"test": benchmark}},
-        "factors": {"f1": {"factor_expression": EXPRESSION,
-                           "split_results": {"test": cached_result} if cached_result else {}}},
+        "factors": {"f1": {"factor_expression": EXPRESSION, "split_results": {}}},
     }
     path.write_text(json.dumps(payload))
+    if cached_result:
+        # A test result is kept in the held-out store, never in the library.
+        held_out_results.write(tmp_path, path, "f1", cached_result)
     return path
 
 

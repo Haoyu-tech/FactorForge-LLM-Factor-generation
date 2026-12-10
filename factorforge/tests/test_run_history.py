@@ -146,3 +146,62 @@ def test_library_lookup_prefers_recorded_suffix_then_default_name(tmp_path):
     assert find_library("exp_20261201_090000", None, factorlib).name.endswith("exp_20261201_090000.json")
     assert find_library("exp_20261201_090000", {"settings": {"librarySuffix": "gone"}}, factorlib) is not None
     assert find_library("exp_20991231_000000", None, factorlib) is None
+
+
+def test_run_summary_reports_trials_from_the_scope_ledger(tmp_path):
+    from statistics import NormalDist
+    from quantaalpha.research.trial_ledger import TrialLedger
+
+    run, factorlib = tmp_path / "log" / "exp_20261210_090000", tmp_path / "data" / "factorlib"
+    run.mkdir(parents=True)
+    factorlib.mkdir(parents=True)
+    ledger = TrialLedger(tmp_path / "data" / "ledger" / "trials_us_sp500_198701_201412.jsonl")
+    for i in range(20):
+        ledger.record({"experiment_id": "exp_old", "outcome": "gate_rejected"})
+    ledger.record({"experiment_id": run.name, "outcome": "gate_rejected"})
+    ledger.record({"experiment_id": run.name, "outcome": "tested", "admitted": True, "near_pass": False,
+                   "bar": 3.02, "alpha": 0.05, "t_floor": 3.0})
+    ledger.record({"experiment_id": run.name, "outcome": "tested", "admitted": False, "near_pass": True,
+                   "bar": 3.03, "alpha": 0.05, "t_floor": 3.0})
+
+    trials = summarize_run(run, factorlib)["trials"]
+
+    assert trials["tried"] == 3 and trials["tested"] == 2 and trials["admitted"] == 1 and trials["nearPass"] == 1
+    assert trials["byOutcome"] == {"gate_rejected": 1, "tested": 2}
+    assert (trials["firstTrial"], trials["lastTrial"], trials["cumulativeTrials"]) == (21, 23, 23)
+    assert trials["barRange"] == [3.02, 3.03]
+    assert trials["scope"] == "us_sp500_198701_201412"
+    # The next candidate is the 24th: z at 1 - 0.05 / 48.
+    assert abs(trials["nextBar"] - NormalDist().inv_cdf(1 - 0.05 / 48)) < 1e-12
+    assert summarize_run(tmp_path / "log" / "exp_20261101_000000", factorlib)["trials"] is None
+
+
+def test_archive_report_joins_archive_and_ledger_per_scope(tmp_path):
+    from quantaalpha.backtest.admission import bonferroni_bar
+    from quantaalpha.research.factor_archive import FactorArchive
+    from quantaalpha.research.trial_ledger import TrialLedger
+    from quantaalpha.utils.run_history import archive_report
+
+    data = tmp_path / "data"
+    scope = "us_crsp_all_p5_198701_201412"
+    ledger = TrialLedger(data / "ledger" / f"trials_{scope}.jsonl")
+    for _ in range(29):
+        ledger.record({"experiment_id": "e", "outcome": "gate_rejected"})
+    ledger.record({"experiment_id": "e", "outcome": "tested", "admitted": True, "alpha": 0.05, "t_floor": 3.0})
+    archive = FactorArchive(data / "archive" / f"archive_{scope}.json")
+    archive.offer({"expression": "A", "name": "a", "admission": {"t_stat": 3.01, "bar": 3.0, "n": 5, "admitted": True},
+                   "backtest_metrics": {"evolution_score": 61.0}})
+    archive.offer({"expression": "B", "name": "b", "admission": {"t_stat": -3.4, "bar": 3.5, "n": 120, "admitted": False}})
+    # Another universe whose name starts with the same text must not be mixed in.
+    TrialLedger(data / "ledger" / "trials_us_crsp_all_p5_small_198701_201412.jsonl").record({"outcome": "tested"})
+
+    (report,) = archive_report(data, "us", "crsp_all_p5")
+
+    assert report["scope"] == scope and report["sample"] == ["198701", "201412"]
+    assert report["cumulativeTrials"] == 30 and report["tested"] == 1 and report["admitted"] == 1
+    assert report["nextBar"] == bonferroni_bar(31) and 3.1 < report["nextBar"] < 3.2
+    first, second = report["entries"]
+    assert (first["name"], first["admission"]["tStat"], first["admission"]["trialCount"]) == ("a", 3.01, 5)
+    assert first["evolutionScore"] == 61.0 and first["clearsNextBar"] is False   # admitted at N = 5, below today's bar
+    assert second["clearsNextBar"] is True and second["admission"]["admitted"] is False
+    assert archive_report(data, "us", "sp500") == []

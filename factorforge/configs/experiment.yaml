@@ -112,11 +112,63 @@ evolution:
   # Best trajectories of earlier runs offered as crossover elites (0 disables). Only runs
   # on the same market, universe and validation window, started after the qlib data store
   # was last rebuilt, are eligible; seeds are never mutated or counted as this run's rounds.
-  seed_from_previous_runs: 4
+  # Off for the same reason as the archive (below): seeds are ranked by the four-year
+  # validation score, which barely predicts itself, so nothing is carried across runs
+  # until that score is fixed.
+  seed_from_previous_runs: 0
 
   # Cleanup on finish: true=delete trajectory pool file after experiment; false=keep for analysis
   cleanup_on_finish: false
 
+
+# ============================================================
+# ADMISSION TEST
+# Every candidate factor is recorded in the scope's trial ledger
+# (data/ledger/trials_<market>_<universe>_<sample>.jsonl). A factor with usable
+# values is tested on the training + validation months: the Newey-West t of its
+# mean monthly Rank IC against the JKP next-month excess return. It is admitted
+# when |t| >= max(t_floor, Bonferroni critical value at alpha over N), where N
+# counts every candidate tried on the scope, in this and earlier runs, and its
+# slope survives the JKP controls (jkp_slope_t). The 153 JKP characteristics go
+# through the same Rank IC test and the factor is scored against them. US universes only; elsewhere candidates are counted but not tested.
+# ============================================================
+admission:
+  enabled: true
+  # Family-wise error rate for the Bonferroni bound
+  alpha: 0.05
+  # The bar never falls below this |t|
+  t_floor: 3.0
+  # Second condition: the factor's Fama-MacBeth slope with all 153 JKP characteristics
+  # as controls must have a t of at least this, in the same direction as its Rank IC.
+  # A slope that cannot be estimated fails. 0 switches the condition off.
+  jkp_slope_t: 1.0
+  # Factors with |t| at or above this enter the archive as near-passes. Pure noise
+  # reaches |t| >= 2.0 4.6% of the time (about 14 of 300 tested factors) and
+  # |t| >= 2.5 1.2% of the time (about 4 of 300).
+  near_pass_t: 2.5
+  # Stocks a month needs for its Rank IC to count
+  min_stocks: 30
+
+# ============================================================
+# FACTOR ARCHIVE
+# Admitted factors and near-passes of every run on the scope
+# (data/archive/archive_<scope>.json). A new run starts from them: they are
+# crossover parents, and each mutation round refines the least-refined entries.
+# When enabled and non-empty the archive replaces seed_from_previous_runs.
+# Prompts show an archived factor by its admission test only, never by its
+# stored validation metrics or the evaluator's feedback.
+#
+# Off until the validation score predicts itself: in the last review a factor's
+# net Sharpe in 2011-12 had a rank correlation of 0.22 with its net Sharpe in
+# 2013-14, so lessons kept across runs would mostly record noise. The trial
+# ledger and the admission test stay on.
+# ============================================================
+archive:
+  enabled: false
+  # Entries kept; the weakest near-pass is dropped first, admitted factors never
+  capacity: 30
+  # Archive entries refined in each mutation round (0 = crossover parents only)
+  refine_per_round: 2
 
 # ============================================================
 # QUALITY GATE CONFIGURATION

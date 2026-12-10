@@ -89,14 +89,13 @@ class CrossoverOperator:
             for f in parent.factors
         ) or "  N/A\n"
 
-        metrics_str = "".join(
-            f"  - {k}: {v:.4f}\n"
-            for k, v in (parent.backtest_metrics or {}).items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-        ) or "  N/A\n"
+        metrics_str = "".join(f"  - {k}: {v:.4f}\n" for k, v in parent.prompt_metrics().items())
+        if parent.is_archived():
+            metrics_str = f"  {parent.admission_text()}\n"
+        metrics_str = metrics_str or "  N/A\n"
 
         hypothesis = parent.hypothesis or "N/A"
-        feedback = parent.feedback_text() or "N/A"
+        feedback = parent.prompt_feedback() or "N/A"
         template = self.prompts.get("parent_template", "")
         if template:
             return template.format(

@@ -124,6 +124,8 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
             self.factor_constructor.weighted_blend_check = str(
                 self.quality_gate_config.get("weighted_blend_check", "crossover")
             ).lower()
+            # Lets the quality gate record the candidates it rejects in the trial ledger.
+            self.factor_constructor.trial_context = self._trial_context()
             logger.log_object(self.factor_constructor, tag="experiment generation")
 
             self.coder: Developer = import_class(PROP_SETTING.coder)(scen)
@@ -148,6 +150,24 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
         logger.info(f"Loaded AlphaAgentLoop, backtest in {'local' if use_local else 'Docker'}")
         return instance
 
+    def _trial_context(self) -> dict[str, Any]:
+        """Which run, trajectory and round a candidate factor belongs to (trial ledger)."""
+        import os
+        experiment_id = os.environ.get("EXPERIMENT_ID")
+        if not experiment_id:
+            try:
+                experiment_id = next(
+                    (part for part in Path(str(logger.log_trace_path)).parts if part.startswith("exp_")), "unknown"
+                )
+            except Exception:
+                experiment_id = "unknown"
+        return {
+            "experiment_id": experiment_id,
+            "trajectory_id": getattr(self, "trajectory_id", ""),
+            "round": getattr(self, "round_idx", 0),
+            "phase": getattr(self, "evolution_phase", "original"),
+        }
+
     @measure_time
     @stop_event_check
     def factor_propose(self, prev_out: dict[str, Any]):
@@ -171,8 +191,16 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
     @stop_event_check
     def factor_calculate(self, prev_out: dict[str, Any]):
         """Compute factor values from factor expressions."""
+        from quantaalpha.pipeline import admission_step
         with logger.tag("d"):  # develop
-            factor = self.coder.develop(prev_out["factor_construct"])
+            try:
+                factor = self.coder.develop(prev_out["factor_construct"])
+            except Exception as error:
+                # The candidates were tried even though no code survived.
+                admission_step.record_failed_batch(
+                    prev_out["factor_construct"], self._trial_context(), f"Coder failed: {error}"
+                )
+                raise
             logger.log_object(factor.sub_workspace_list, tag="coder result")
         return factor
     
@@ -181,12 +209,25 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
     @stop_event_check
     def factor_backtest(self, prev_out: dict[str, Any]):
         """Run backtest for factors."""
+        from quantaalpha.pipeline import admission_step
         with logger.tag("ef"):  # evaluate and feedback
             logger.info(f"Start factor backtest (Local: {self.use_local})")
-            exp = self.runner.develop(prev_out["factor_calculate"], use_local=self.use_local)
-            if exp is None:
-                logger.error(f"Factor extraction failed.")
-                raise FactorEmptyError("Factor extraction failed.")
+            try:
+                exp = self.runner.develop(prev_out["factor_calculate"], use_local=self.use_local)
+                if exp is None:
+                    logger.error(f"Factor extraction failed.")
+                    raise FactorEmptyError("Factor extraction failed.")
+            except Exception as error:
+                admission_step.record_failed_batch(
+                    prev_out["factor_calculate"], self._trial_context(), f"Backtest failed: {error}"
+                )
+                raise
+            # Every candidate gets its final outcome in the trial ledger; those
+            # with usable values go through the admission test, and the result
+            # gains factor.<name>.admission.* rows for feedback and the library.
+            admission_step.run_admission(
+                exp, self._trial_context(), hypothesis=prev_out.get("factor_propose"),
+            )
             logger.log_object(exp, tag="runner result")
             self._last_experiment = exp
 
@@ -253,6 +294,9 @@ class AlphaAgentLoop(LoopBase, metaclass=LoopMeta):
         self.trace.hist.append((prev_out["factor_propose"], prev_out["factor_backtest"], feedback))
         
         self._last_feedback = feedback
+
+        from quantaalpha.pipeline import admission_step
+        admission_step.attach_feedback(prev_out["factor_backtest"], feedback)
 
         # Auto-save factors to unified factor library
         try:

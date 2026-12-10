@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { FactorList } from '@/components/FactorList';
 import { RoundFeedbackPanel } from '@/components/RoundFeedbackPanel';
+import { outcomeLabel } from '@/components/AdmissionPanel';
 import type { PageId } from '@/components/layout/Layout';
 import { useLanguage } from '@/context/LanguageContext';
 import { getExperiment, listExperiments } from '@/services/api';
@@ -263,6 +264,9 @@ export const RunHistoryPage: React.FC<RunHistoryPageProps> = ({ onNavigate, isAc
                     <th className="px-4 py-3 font-medium text-right whitespace-nowrap">{zh ? '轮次' : 'Rounds'}</th>
                     <th className="px-4 py-3 font-medium text-right whitespace-nowrap">{zh ? '采纳' : 'Accepted'}</th>
                     <th className="px-4 py-3 font-medium text-right whitespace-nowrap">{zh ? '因子数' : 'Factors'}</th>
+                    <th className="px-4 py-3 font-medium text-right whitespace-nowrap" title={zh ? '本次运行尝试的候选因子数（含被质量门拒绝和代码失败的）/ 通过准入检验的个数' : 'Candidates this run tried (including gate rejections and failed code) / admitted by the admission test'}>
+                      {zh ? '尝试 / 准入' : 'Tried / admitted'}
+                    </th>
                     <th className="px-4 py-3 font-medium text-right whitespace-nowrap" title={zh ? '进化评分最高的一轮，验证集' : 'Round with the highest evolution score, validation split'}>
                       {zh ? '最佳轮 Rank IC' : 'Best round Rank IC'}
                     </th>
@@ -286,6 +290,9 @@ export const RunHistoryPage: React.FC<RunHistoryPageProps> = ({ onNavigate, isAc
                         {run.rounds ? `${run.rounds.accepted} / ${run.rounds.total}` : '—'}
                       </td>
                       <td className="px-4 py-3 text-right font-mono">{run.library?.factorCount ?? '—'}</td>
+                      <td className="px-4 py-3 text-right font-mono whitespace-nowrap">
+                        {run.trials ? `${run.trials.tried} / ${run.trials.admitted}` : '—'}
+                      </td>
                       <td className="px-4 py-3 text-right font-mono">{num(run.best?.rankIc, 4)}</td>
                       <td className="px-4 py-3 text-right font-mono">{num(run.best?.sharpe, 2)}</td>
                       <td className="px-4 py-3 text-right font-mono whitespace-nowrap">
@@ -385,6 +392,37 @@ export const RunHistoryPage: React.FC<RunHistoryPageProps> = ({ onNavigate, isAc
                   ? (zh
                     ? `采纳 ${run.rounds.accepted} · 未采纳 ${run.rounds.rejected}${run.rounds.noFeedback ? ` · 无反馈 ${run.rounds.noFeedback}` : ''}`
                     : `${run.rounds.accepted} accepted · ${run.rounds.rejected} rejected${run.rounds.noFeedback ? ` · ${run.rounds.noFeedback} no feedback` : ''}`)
+                  : '—')}
+                {fact(zh ? '候选因子' : 'Candidates', run.trials
+                  ? (
+                    <span className="block text-xs leading-5">
+                      <span className="block">
+                        {zh
+                          ? `尝试 ${run.trials.tried} · 检验 ${run.trials.tested} · 准入 ${run.trials.admitted} · 接近通过 ${run.trials.nearPass}`
+                          : `${run.trials.tried} tried · ${run.trials.tested} tested · ${run.trials.admitted} admitted · ${run.trials.nearPass} near-pass`}
+                      </span>
+                      <span className="block text-muted-foreground">
+                        {Object.entries(run.trials.byOutcome).map(([outcome, count]) => `${outcomeLabel(outcome, zh)} ${count}`).join(' · ')}
+                      </span>
+                    </span>
+                  )
+                  : '—')}
+                {fact(zh ? '准入门槛' : 'Admission bar', run.trials
+                  ? (
+                    <span className="block text-xs leading-5">
+                      <span className="block font-mono">
+                        {run.trials.barRange
+                          ? `|t| ≥ ${run.trials.barRange[0].toFixed(2)}${run.trials.barRange[1] > run.trials.barRange[0] ? ` – ${run.trials.barRange[1].toFixed(2)}` : ''}`
+                          : '—'}
+                        {run.trials.firstTrial != null ? ` · N ${run.trials.firstTrial}–${run.trials.lastTrial}` : ''}
+                      </span>
+                      <span className="block text-muted-foreground">
+                        {zh
+                          ? `该范围累计 N = ${run.trials.cumulativeTrials}，下一个候选的门槛 ${run.trials.nextBar.toFixed(3)}`
+                          : `Scope total N = ${run.trials.cumulativeTrials}; the next candidate faces ${run.trials.nextBar.toFixed(3)}`}
+                      </span>
+                    </span>
+                  )
                   : '—')}
                 {fact(zh ? '市场' : 'Market', run.library?.scopeLabel || run.library?.market || '—')}
                 {fact(zh ? '因子库' : 'Library', run.library ? `${run.library.file} (${run.library.factorCount})` : '—')}

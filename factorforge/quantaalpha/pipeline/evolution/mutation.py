@@ -137,15 +137,13 @@ class MutationOperator:
         else:
             parent_factors = "N/A"
 
-        parent_metrics = ""
-        if parent.backtest_metrics:
-            for k, v in parent.backtest_metrics.items():
-                if v is not None:
-                    parent_metrics += f"- {k}: {v:.4f}\n"
+        parent_metrics = "".join(f"- {k}: {v:.4f}\n" for k, v in parent.prompt_metrics().items())
+        if parent.is_archived():
+            parent_metrics = parent.admission_text()
         if not parent_metrics:
             parent_metrics = "N/A"
 
-        parent_feedback = parent.feedback_text() or "N/A"
+        parent_feedback = parent.prompt_feedback() or "N/A"
 
         # Build prompt
         system_prompt = prompts.get("system", "")

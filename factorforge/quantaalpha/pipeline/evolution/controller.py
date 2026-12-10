@@ -142,6 +142,12 @@ class EvolutionController:
         self._mutation_idx = 0  # Current index in mutation targets
         # Earlier runs' best trajectories; crossover elites only, never pool members.
         self._seeds: list[StrategyTrajectory] = []
+        # The scope's factor archive (research.factor_archive): its entries are
+        # seeds and, in each mutation round, refinement parents.
+        self._archive = None
+        self._archive_refine_per_round = 0
+        self._archive_trajectories: list[StrategyTrajectory] = []
+        self._archive_refined: dict[str, int] = {}
 
     def add_seed_trajectories(self, seeds: list[StrategyTrajectory]) -> None:
         """Offer earlier runs' trajectories as crossover elites.
@@ -156,11 +162,49 @@ class EvolutionController:
                 f"score {seed.get_evolution_score():.1f}"
             )
 
+    def attach_archive(self, archive, refine_per_round: int = 2) -> int:
+        """Build on the factor archive of earlier runs instead of starting fresh.
+
+        Every archive entry becomes a seed (a crossover elite, like any seed).
+        Each mutation round also refines up to ``refine_per_round`` of them,
+        the least-refined first, then by archive rank. Returns the entry count.
+        """
+        from quantaalpha.research.factor_archive import entry_to_trajectory
+
+        self._archive = archive
+        self._archive_refine_per_round = max(0, int(refine_per_round))
+        for slot, entry in enumerate(archive.entries()):
+            trajectory = entry_to_trajectory(entry, slot)
+            self._archive_trajectories.append(trajectory)
+            self._archive_refined[trajectory.trajectory_id] = int(entry.get("refined", 0))
+            self._seeds.append(trajectory)
+            admission = trajectory.extra_info.get("admission") or {}
+            logger.info(
+                f"Archive entry {trajectory.trajectory_id} ({entry.get('name')}): "
+                f"t = {admission.get('t_stat')}, admitted = {admission.get('admitted')}, "
+                f"refined {entry.get('refined', 0)} time(s)"
+            )
+        return len(self._archive_trajectories)
+
+    def _archive_refinement_targets(self) -> list[StrategyTrajectory]:
+        ranked = list(enumerate(self._archive_trajectories))
+        ranked.sort(key=lambda item: (self._archive_refined.get(item[1].trajectory_id, 0), item[0]))
+        return [trajectory for _, trajectory in ranked[:self._archive_refine_per_round]]
+
     # ------------------------------------------------------------------
     # Task construction
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _mutation_extras(parent: StrategyTrajectory, mode: str) -> dict[str, Any]:
+        extras: dict[str, Any] = {"mutation_mode": mode}
+        if parent.extra_info.get("archive_expression"):
+            extras["archive_expression"] = parent.extra_info["archive_expression"]
+        return extras
+
     def _mutation_mode_for(self, parent: StrategyTrajectory) -> str:
+        if parent.extra_info.get("archive_expression"):
+            return "refine"  # an archived factor is kept and improved, never abandoned
         mode = self.config.mutation_mode
         if mode in ("refine", "orthogonal"):
             return mode
@@ -338,7 +382,8 @@ class EvolutionController:
 
                 mode = self._mutation_mode_for(parent)
                 suffix = self.mutation_op.generate_mutation_prompt_suffix(parent, mode=mode)
-                tasks.append(self._task(RoundPhase.MUTATION, idx, [parent], suffix, mutation_mode=mode))
+                tasks.append(self._task(RoundPhase.MUTATION, idx, [parent], suffix,
+                                        **self._mutation_extras(parent, mode)))
 
             # If no tasks, transition phase for next call
             if not tasks:
@@ -523,7 +568,8 @@ class EvolutionController:
             # Generate mutation guidance
             mode = self._mutation_mode_for(parent)
             suffix = self.mutation_op.generate_mutation_prompt_suffix(parent, mode=mode)
-            task = self._task(RoundPhase.MUTATION, direction_id, [parent], suffix, mutation_mode=mode)
+            task = self._task(RoundPhase.MUTATION, direction_id, [parent], suffix,
+                              **self._mutation_extras(parent, mode))
 
             self._mutation_idx += 1
             return task
@@ -585,7 +631,13 @@ class EvolutionController:
 
         # Sort by direction_id for consistent ordering
         prev_phase_trajs.sort(key=lambda t: t.direction_id)
-        self._mutation_targets = prev_phase_trajs
+        archive_targets = self._archive_refinement_targets()
+        if archive_targets:
+            logger.info(
+                "Archive refinement: " + ", ".join(t.trajectory_id for t in archive_targets)
+                + f" join round {self._current_round}'s mutation targets"
+            )
+        self._mutation_targets = prev_phase_trajs + archive_targets
 
         # Update active branch count
         self._active_branch_count = len(self._mutation_targets)
@@ -832,6 +884,16 @@ class EvolutionController:
 
         elif phase == RoundPhase.MUTATION:
             logger.info(f"Mutation round complete for direction {direction_id}")
+            expression = task.get("archive_expression")
+            if expression:
+                for parent_id in task.get("parent_trajectory_ids") or []:
+                    if parent_id in self._archive_refined:
+                        self._archive_refined[parent_id] += 1
+                if self._archive is not None:
+                    try:
+                        self._archive.mark_refined(expression)
+                    except OSError as error:
+                        logger.warning(f"Could not record the refinement of {expression}: {error}")
 
         elif phase == RoundPhase.CROSSOVER:
             logger.info(f"Crossover round complete (group {direction_id})")
@@ -919,6 +981,8 @@ class EvolutionController:
         }
         if task.get("mutation_mode"):
             extra_info["mutation_mode"] = task["mutation_mode"]
+        if task.get("archive_expression"):
+            extra_info["refined_from_archive"] = task["archive_expression"]
         baseline = task.get("baseline")
         if baseline:
             # What the evaluator compared this round with (metrics omitted).
@@ -990,6 +1054,8 @@ class EvolutionController:
                 "mutation_mode": self.config.mutation_mode,
                 "seed_from_previous_runs": self.config.seed_from_previous_runs,
                 "seed_trajectory_ids": [t.trajectory_id for t in self._seeds],
+                "archive_entries": len(self._archive_trajectories),
+                "archive_refine_per_round": self._archive_refine_per_round,
             }
         }
 

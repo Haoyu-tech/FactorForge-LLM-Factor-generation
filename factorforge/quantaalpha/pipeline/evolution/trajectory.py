@@ -142,17 +142,63 @@ class StrategyTrajectory:
                 for f in self.factors
             ]
             parts.append("Factors:\n" + "\n".join(factor_strs))
-        if self.backtest_metrics:
-            metrics_str = ", ".join(
-                f"{k}={v:.4f}" for k, v in self.backtest_metrics.items()
-                if isinstance(v, (int, float)) and not isinstance(v, bool)
-            )
-            if metrics_str:
-                parts.append(f"Metrics: {metrics_str}")
-        feedback = self.feedback_text()
+        metrics_str = ", ".join(f"{k}={v:.4f}" for k, v in self.prompt_metrics().items())
+        if metrics_str:
+            parts.append(f"Metrics: {metrics_str}")
+        admission = self.admission_text()
+        if admission:
+            parts.append(admission)
+        feedback = self.prompt_feedback()
         if feedback:
             parts.append(f"Feedback:\n{feedback}")
         return "\n\n".join(parts)
+
+    def is_archived(self) -> bool:
+        """True for a factor loaded from the archive of earlier runs."""
+        return bool(self.extra_info.get("archive_expression"))
+
+    def prompt_metrics(self) -> dict[str, float]:
+        """The metrics a prompt may show.
+
+        None for an archived factor: its stored metrics and feedback come from
+        the four-year validation score, which barely predicts itself, so a
+        prompt shows it by its admission test (``admission_text``) only. The
+        metrics stay on the trajectory for selection.
+        """
+        if self.is_archived():
+            return {}
+        return {
+            k: v for k, v in (self.backtest_metrics or {}).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+
+    def prompt_feedback(self) -> str:
+        """The evaluator's feedback a prompt may show; none for an archived factor."""
+        return "" if self.is_archived() else self.feedback_text()
+
+    def admission_text(self) -> str:
+        """The admission-test result of an archived factor, for the refine prompt."""
+        a = self.extra_info.get("admission") or {}
+        t, bar = a.get("t_stat"), a.get("bar")
+        if not isinstance(t, (int, float)) or not isinstance(bar, (int, float)):
+            return ""
+        verdict = "admitted" if a.get("admitted") else "not admitted"
+        text = (
+            f"Admission test: Newey-West t of the mean monthly Rank IC = {t:.2f}"
+            + (f" over {a['months']} months" if a.get("months") else "")
+            + f"; the bar was |t| >= {bar:.2f} at N = {a.get('n')} factors tried -> {verdict}."
+        )
+        if isinstance(a.get("jkp_percentile"), (int, float)):
+            text += (f" Its |t| is above {a['jkp_percentile']:.0%} of the {a.get('jkp_count')} JKP "
+                     "characteristics run through the same test.")
+        if isinstance(a.get("slope_with_jkp_t"), (int, float)):
+            text += f" Fama-MacBeth slope t with all JKP characteristics as controls: {a['slope_with_jkp_t']:.2f}"
+            if isinstance(a.get("jkp_slope_bar"), (int, float)):
+                text += (f" (admission needs at least {a['jkp_slope_bar']:.1f} in the direction of the Rank IC; "
+                         + ("met" if a.get("clears_jkp_slope") else "NOT met: the factor adds too little beyond "
+                            "the published characteristics") + ")")
+            text += "."
+        return text
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""

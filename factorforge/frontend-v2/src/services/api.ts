@@ -272,6 +272,93 @@ export async function getExperimentFeedback(experimentId: string) {
  */
 export type RunStatus = 'pending' | 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted' | 'unknown';
 
+/** A factor's admission-test record, as the backend stored it at mining time. */
+export interface AdmissionView {
+  /** tested | untested | code_failed | unusable_values */
+  status?: string;
+  reason?: string | null;
+  admitted?: boolean;
+  nearPass?: boolean;
+  /** Newey-West t of the mean monthly Rank IC on the training + validation sample. */
+  tStat?: number | null;
+  rankIcMean?: number | null;
+  icPositiveShare?: number | null;
+  months?: number | null;
+  sample?: [string, string] | null;
+  averageStocks?: number | null;
+  nwLags?: number | null;
+  /** The |t| it had to reach: max(tFloor, Bonferroni at alpha over trialCount). */
+  bar?: number | null;
+  /** N: candidates tried on the scope up to and including this one. */
+  trialCount?: number | null;
+  alpha?: number | null;
+  tFloor?: number | null;
+  /** Whether |tStat| reached the bar. */
+  clearsBar?: boolean;
+  /** Minimum slope t with JKP controls, in the direction of the Rank IC; null when the condition is off. */
+  jkpSlopeBar?: number | null;
+  clearsJkpSlope?: boolean;
+  /** Share of the JKP characteristics with a lower |t| under the same test. */
+  jkpPercentile?: number | null;
+  jkpClearingBar?: number | null;
+  jkpCount?: number | null;
+  slopeWithJkpT?: number | null;
+  deltaAdjR2?: number | null;
+  inArchive?: boolean;
+  universe?: string | null;
+}
+
+/** Candidates one run tried, from the trial ledger of its scope. */
+export interface RunTrials {
+  ledger: string;
+  scope: string;
+  tried: number;
+  tested: number;
+  admitted: number;
+  nearPass: number;
+  byOutcome: Record<string, number>;
+  firstTrial: number | null;
+  lastTrial: number | null;
+  /** Lowest and highest bar applied during the run (it rises with N). */
+  barRange: [number, number] | null;
+  cumulativeTrials: number;
+  nextBar: number;
+  alpha: number;
+  tFloor: number;
+}
+
+export interface ArchiveEntry {
+  name: string | null;
+  expression: string;
+  hypothesis: string | null;
+  description: string | null;
+  admission: AdmissionView | null;
+  clearsNextBar: boolean;
+  evolutionScore: number | null;
+  refined: number;
+  addedAt: string | null;
+  source: { experiment_id?: string | null; trajectory_id?: string | null; round?: number | null; phase?: string | null };
+}
+
+/** Archive and trial count of one admission sample on a market and universe. */
+export interface ArchiveScope {
+  scope: string;
+  sample: [string, string];
+  cumulativeTrials: number;
+  byOutcome: Record<string, number>;
+  tested: number;
+  admitted: number;
+  nextBar: number;
+  alpha: number;
+  tFloor: number;
+  entries: ArchiveEntry[];
+}
+
+export async function getFactorArchive(marketMode: string, market: string) {
+  const qs = new URLSearchParams({ marketMode, market });
+  return request<{ marketMode: string; market: string; scopes: ArchiveScope[] }>(`/api/v1/archive?${qs.toString()}`);
+}
+
 /** One run folder under log/, summarised by the backend from the files it left. */
 export interface RunSummary {
   experimentId: string;
@@ -311,6 +398,8 @@ export interface RunSummary {
     scopeLabel: string | null;
     splitWindows: Record<'train' | 'valid' | 'test', [string, string]> | null;
   } | null;
+  /** Null for runs made before the trial ledger existed. */
+  trials: RunTrials | null;
   hasResults: boolean;
   /** Set when this backend is tracking the run live. */
   taskId?: string;
