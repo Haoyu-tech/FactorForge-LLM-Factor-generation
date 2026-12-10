@@ -25,6 +25,7 @@ import {
   warmCache,
 } from '@/services/api';
 import type { BacktestConfigResponse, CacheStatusResponse } from '@/services/api';
+import { BenchmarkComparePanel } from '@/components/BenchmarkComparePanel';
 import {
   AreaChart,
   Area,
@@ -1264,6 +1265,9 @@ export const BacktestPage: React.FC = () => {
           </CardContent>
         </Card>
       )}
+
+      {/* Saved Kelly runs against the pinned benchmark */}
+      <BenchmarkComparePanel refreshKey={task?.status === 'completed' ? task.taskId : undefined} />
 
       {/* Logs Panel */}
       {(logs.length > 0 || isRunning) && (

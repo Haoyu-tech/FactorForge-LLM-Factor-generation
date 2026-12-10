@@ -2577,6 +2577,63 @@ async def latest_backtest():
     return ApiResponse(success=True, data={"task": restored})
 
 
+def _backtest_output_dir() -> Path:
+    """The folder every backtest writes its result files into (configs/backtest.yaml)."""
+    try:
+        config = yaml.safe_load((PROJECT_ROOT / "configs" / "backtest.yaml").read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        config = {}
+    folder = Path((config.get("experiment") or {}).get("output_dir", "data/results/backtest_v2_results"))
+    return folder if folder.is_absolute() else PROJECT_ROOT / folder
+
+
+class BenchmarkPinRequest(BaseModel):
+    stem: str = Field(..., min_length=1, max_length=200)
+
+
+@app.get("/api/v1/backtest/runs", response_model=ApiResponse)
+async def list_backtest_runs():
+    """Saved Kelly runs, the pinned benchmark, and which runs can be compared with it."""
+    from quantaalpha.backtest import run_comparison
+
+    data = await asyncio.to_thread(run_comparison.list_runs, _backtest_output_dir())
+    return ApiResponse(success=True, data=data)
+
+
+@app.put("/api/v1/backtest/benchmark", response_model=ApiResponse)
+async def pin_backtest_benchmark(req: BenchmarkPinRequest):
+    """Pin a saved Kelly-only run as the benchmark; retention then keeps it."""
+    from quantaalpha.backtest.benchmark_pin import pin_benchmark
+
+    try:
+        entry = pin_benchmark(_backtest_output_dir(), req.stem)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    return ApiResponse(success=True, data={"benchmark": entry})
+
+
+@app.get("/api/v1/backtest/compare", response_model=ApiResponse)
+async def compare_backtest_runs(
+    runs: str = Query(..., description="Comma-separated run stems"),
+    benchmark: Optional[str] = None,
+):
+    """Each run against the benchmark, month by month. Test-period results, opened by hand."""
+    from quantaalpha.backtest import run_comparison
+
+    stems = [stem.strip() for stem in runs.split(",") if stem.strip()]
+    if not stems:
+        raise HTTPException(status_code=400, detail="Name at least one run to compare")
+    try:
+        data = await asyncio.to_thread(run_comparison.compare_runs, _backtest_output_dir(), stems, benchmark)
+    except run_comparison.NoBenchmarkError as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error))
+    return ApiResponse(success=True, data=data)
+
+
 @app.get("/api/v1/backtest/{task_id}", response_model=ApiResponse)
 async def get_backtest_status(task_id: str):
     """Get backtest task status and results."""

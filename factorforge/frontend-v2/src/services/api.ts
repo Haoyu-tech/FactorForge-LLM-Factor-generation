@@ -591,6 +591,135 @@ export async function cancelBacktest(taskId: string) {
   return request(`/api/v1/backtest/${taskId}`, { method: 'DELETE' });
 }
 
+// ========================== Benchmark comparison ==========================
+
+export interface SettingDifference {
+  setting: string;
+  benchmark: unknown;
+  run: unknown;
+}
+
+export interface BacktestRunSummary {
+  stem: string;
+  run_id: string | null;
+  created_at: string;
+  factor_source: string | null;
+  model_type: string | null;
+  market: string | null;
+  test_range: string | null;
+  correlation_threshold: number | null;
+  factor_count_last: number | null;
+  llm_factor_count: number | null;
+  llm_selected_last: number | null;
+  llm_quality_filter: string | null;
+  annualized_net_return: number | null;
+  sharpe_ratio: number | null;
+  max_drawdown: number | null;
+  rank_ic: number | null;
+  has_predictions: boolean;
+  has_coefficients: boolean;
+  pinned: boolean;
+  comparable?: boolean;
+  differences?: SettingDifference[];
+}
+
+export interface BacktestRunList {
+  benchmark: string | null;
+  benchmark_settings: Record<string, unknown> | null;
+  runs: BacktestRunSummary[];
+}
+
+export interface RunProfile {
+  annualized_gross_return: number | null;
+  annualized_net_return: number | null;
+  annualized_volatility: number | null;
+  sharpe_ratio: number | null;
+  max_drawdown: number | null;
+  annualized_turnover: number | null;
+  total_transaction_cost: number | null;
+  rank_ic: number | null;
+  rank_icir: number | null;
+  ic: number | null;
+  factor_count_last: number | null;
+  llm_factor_count_last: number | null;
+  lasso_alpha: number | null;
+}
+
+export interface MeanDifference {
+  mean: number | null;
+  t: number | null;
+  positive_share: number | null;
+}
+
+export interface PruningExchange {
+  kept: string;
+  removed: string;
+  correlation: number | null;
+}
+
+export interface RunAttribution {
+  available: boolean;
+  reason?: string;
+  refits?: number;
+  llm_factors_computed?: number | null;
+  llm_factors?: { factor: string; selection_rate: number; mean_coef: number; mean_abs_coef: number; last_coef: number }[];
+  llm_weight_share?: { date: string; value: number }[];
+  kelly_selection_change?: { factor: string; benchmark_rate: number; run_rate: number; change: number }[];
+  pruning: { kelly_replaced_by_llm: PruningExchange[]; llm_removed_for_kelly: PruningExchange[] };
+}
+
+export interface RunComparison {
+  stem: string;
+  run_id: string | null;
+  comparable: boolean;
+  differences: SettingDifference[];
+  reason?: string;
+  months?: number;
+  first_month?: string;
+  last_month?: string;
+  nw_lags?: number;
+  profile?: { benchmark: RunProfile; run: RunProfile };
+  spanning?: {
+    alpha_monthly: number | null; alpha_annual: number | null; alpha_t: number | null;
+    beta: number | null; beta_t: number | null; r2: number | null; appraisal_ratio: number | null;
+  };
+  return_difference?: MeanDifference & { mean_annual: number | null };
+  rank_ic_difference?: Partial<MeanDifference> & {
+    available: boolean; reason?: string; months?: number; benchmark_mean?: number | null; run_mean?: number | null;
+  };
+  sharpe_difference?: {
+    available: boolean; reason?: string; run_sharpe?: number | null; benchmark_sharpe?: number | null;
+    difference?: number | null; se?: number | null; z?: number | null; p_value?: number | null;
+  };
+  curves?: { date: string; benchmark: number; run: number; difference: number }[];
+  deciles?: { benchmark: (number | null)[]; run: (number | null)[] };
+  attribution?: RunAttribution;
+}
+
+export interface BacktestComparison {
+  benchmark: BacktestRunSummary;
+  settings: Record<string, unknown>;
+  formulas: Record<string, string>;
+  comparisons: RunComparison[];
+}
+
+export async function listBacktestRuns() {
+  return request<BacktestRunList>('/api/v1/backtest/runs');
+}
+
+export async function pinBacktestBenchmark(stem: string) {
+  return request<{ benchmark: { stem: string; run_id: string | null; pinned_at: string } }>(
+    '/api/v1/backtest/benchmark',
+    { method: 'PUT', body: JSON.stringify({ stem }) },
+  );
+}
+
+export async function compareBacktests(stems: string[], benchmark?: string) {
+  const params = new URLSearchParams({ runs: stems.join(',') });
+  if (benchmark) params.set('benchmark', benchmark);
+  return request<BacktestComparison>(`/api/v1/backtest/compare?${params.toString()}`);
+}
+
 // ========================== System Config API ==========================
 
 export async function getSystemConfig() {
