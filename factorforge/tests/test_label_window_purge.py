@@ -145,8 +145,9 @@ def recorded(monkeypatch):
     monkeypatch.setattr(split_evaluation, "_signal_from_factor", lambda *_args, **_kwargs: signal)
     seen = {}
 
-    def analytics(signal, realized, *_args, **_kwargs):
+    def analytics(signal, realized, *_args, **kwargs):
         seen["realized"] = realized
+        seen["kwargs"] = kwargs
         raise Scored
 
     monkeypatch.setattr(split_evaluation, "calculate_industry_aware_analytics", analytics)
@@ -171,6 +172,16 @@ def test_validation_split_scores_no_return_realized_after_it(tmp_path, recorded)
     _evaluate_valid(tmp_path, _store(tmp_path))
     realized_dates = seen["realized"].index.get_level_values("datetime")
     assert realized_dates.max() == pd.Timestamp("2014-12-29")
+
+
+@pytest.mark.parametrize("ret_total", [False, True])
+def test_split_pnl_is_dated_on_the_session_its_return_is_earned(tmp_path, recorded, ret_total):
+    # The Dec 29 signal's return is earned on Dec 31; P&L and the
+    # Fama-French regression must date it there, not on Dec 29.
+    _, seen = recorded
+    _evaluate_valid(tmp_path, _store(tmp_path, ret_total=ret_total))
+    assert seen["kwargs"]["label_horizon"] == 2
+    assert [str(day) for day in seen["kwargs"]["calendar"]] == CALENDAR
 
 
 def test_us_split_scores_total_returns_when_the_store_has_them(tmp_path, recorded):

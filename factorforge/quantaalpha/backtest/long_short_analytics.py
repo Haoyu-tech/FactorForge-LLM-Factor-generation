@@ -1,5 +1,6 @@
 """Long/short portfolio analytics shared by mining and backtests."""
 from __future__ import annotations
+import re
 from typing import Any
 import numpy as np
 import pandas as pd
@@ -16,6 +17,38 @@ def default_periods_per_year(environment=None) -> float:
     import os
     env = os.environ if environment is None else environment
     return 365.25 if str(env.get("MARKET_MODE", "us")).strip().lower() == "crypto" else 252.0
+
+def label_horizon(label_expression) -> int:
+    """Sessions from the signal date to the session whose return the label pays.
+
+    ``Ref($ret_total, -2)`` and ``Ref($close, -2) / Ref($close, -1) - 1`` at t
+    pay the return from the close of t+1 to the close of t+2, which CRSP and
+    the Fama-French files date t+2: horizon 2. A label with no ``Ref`` gives 0.
+    """
+    offsets = [int(value) for value in re.findall(r"Ref\(\s*\$\w+\s*,\s*-(\d+)\s*\)", str(label_expression or ""))]
+    return max(offsets) if offsets else 0
+
+
+def _earned_sessions(dates, calendar, horizon):
+    """The session on which the label booked at each signal date is earned."""
+    if not horizon:
+        return dates
+    if calendar is None:
+        raise ValueError(f"A label horizon of {horizon} sessions needs the trading calendar to date P&L")
+    sessions = pd.DatetimeIndex(pd.to_datetime(list(calendar))).unique().sort_values()
+    positions = sessions.get_indexer(dates)
+    if (positions < 0).any():
+        missing = dates[positions < 0][0].strftime("%Y-%m-%d")
+        raise ValueError(f"Signal date {missing} is not a session of the trading calendar")
+    positions = positions + int(horizon)
+    if (positions >= len(sessions)).any():
+        late = dates[positions >= len(sessions)][0].strftime("%Y-%m-%d")
+        raise ValueError(
+            f"The trading calendar ends before the return booked at {late} is earned, "
+            f"{horizon} sessions later"
+        )
+    return sessions[positions]
+
 
 def _series(data, name):
     s = data if isinstance(data, pd.Series) else data.iloc[:, 0]
@@ -136,11 +169,17 @@ def drift_weights(weights, returns, portfolio_return):
 
 def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), *,
         quantile=.1, min_positions=20, transaction_cost=.0005, short_borrow_rate=0.0,
-        periods_per_year=None, missing_return=0.0):
+        periods_per_year=None, missing_return=0.0, label_horizon=0, calendar=None):
     """Daily P&L for daily/weekly/monthly rebalancing; long-short is 50/50.
 
     ``realized`` at date t is the return earned by a position formed from the
-    signal at t. Portfolios are formed from every name with a finite signal;
+    signal at t. That return is earned ``label_horizon`` sessions of
+    ``calendar`` after t (2 for the daily labels, see :func:`label_horizon`),
+    and each P&L row is dated on that session, as CRSP and the Fama-French
+    files date returns; factor regressions join on these dates. With the
+    default horizon of 0, rows keep the signal date.
+
+    Portfolios are formed from every name with a finite signal;
     whether its realized return later turns out to be missing is unknown at
     formation and is never used to choose names. Held names keep earning
     their realized return when their signal drops out (``realized`` may
@@ -185,6 +224,8 @@ def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), 
     has_score = np.zeros(len(dates), dtype=bool)
     has_score[np.unique(row[keep])] = True
     signal_dates = dates[has_score]
+    # Rebalancing runs on signal dates; P&L is booked when the return is earned.
+    pnl_dates = _earned_sessions(dates, calendar, label_horizon)
 
     names = ["long", "short", "long_short", *[f"group_{i}" for i in range(1, 11)]]
     ppy = float(periods_per_year) if periods_per_year else default_periods_per_year()
@@ -229,7 +270,7 @@ def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), 
                 cost = turnover * transaction_cost
                 exposure = float(np.abs(weight).sum())
                 borrow = short_borrow_rate / ppy * float(np.abs(weight[weight < 0]).sum())
-                records[name].append({"date": date, "gross_return": gross,
+                records[name].append({"date": pnl_dates[t], "gross_return": gross,
                     "net_return": gross - cost - borrow, "turnover": turnover,
                     "transaction_cost": cost, "borrow_cost": borrow,
                     "positions": len(cols), "is_rebalance": rebalanced,
