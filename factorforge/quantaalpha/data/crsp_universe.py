@@ -107,9 +107,15 @@ def membership_intervals(dates: pd.Series, mask: np.ndarray) -> list[tuple[str, 
 def _stream_daily_stock_file(source: Path, raw_dir: Path, start_date: str, end_date: str,
                              block_size: int) -> tuple[pd.DataFrame, dict]:
     """Pass 1: split the Daily Stock File into one raw CSV per PERMNO and
-    collect each qualifying security's month-end snapshot."""
+    collect each qualifying security's month-end snapshot.
+
+    The file is read with its delta files (rows of later WRDS releases, see
+    ``deltas.source_parts``); every row goes to the same per-PERMNO CSV, so
+    pass 2 adjusts a security's whole history at once."""
     import pyarrow as pa
     import pyarrow.csv as pacsv
+
+    from .deltas import source_parts
 
     types = {name: pa.string() for name in _STRING_COLUMNS}
     types.update({name: pa.float64() for name in _NUMERIC_COLUMNS})
@@ -117,54 +123,63 @@ def _stream_daily_stock_file(source: Path, raw_dir: Path, start_date: str, end_d
     start, end = pd.Timestamp(start_date), pd.Timestamp(end_date)
     snapshots: list[pd.DataFrame] = []
     counts = {"rows_read": 0, "rows_in_window": 0, "delisting_rows_dropped": 0}
-    with zipfile.ZipFile(source) as archive:
-        member = next(info for info in archive.infolist() if not info.is_dir())
-        with archive.open(member) as stream:
-            reader = pacsv.open_csv(
-                stream, read_options=pacsv.ReadOptions(block_size=block_size), convert_options=convert,
-            )
-            for batch in reader:
-                chunk = batch.to_pandas()
-                counts["rows_read"] += len(chunk)
-                chunk["date"] = pd.to_datetime(chunk["DlyCalDt"], format="%Y-%m-%d", errors="coerce")
-                chunk = chunk[(chunk["date"] >= start) & (chunk["date"] <= end) & chunk["PERMNO"].notna()]
-                # CIZ adds a row after the last trading day carrying the
-                # delisting return; delisting returns are merged separately
-                # (as in the S&P 500 store), so the extra row would double count.
-                delisting_row = chunk["DlyDelFlg"].astype(str).str.strip().eq("Y")
-                counts["delisting_rows_dropped"] += int(delisting_row.sum())
-                chunk = chunk[~delisting_row]
-                if chunk.empty:
-                    continue
-                counts["rows_in_window"] += len(chunk)
-                raw = pd.DataFrame({
-                    "date": chunk["date"].dt.strftime("%Y-%m-%d"),
-                    "prc": chunk["DlyPrc"].abs(),
-                    "open": chunk["DlyOpen"], "high": chunk["DlyHigh"], "low": chunk["DlyLow"],
-                    "close": chunk["DlyClose"], "vol": chunk["DlyVol"], "ret": chunk["DlyRet"],
-                    "facpr": chunk["DlyFacPrc"], "cap": chunk["DlyCap"], "permco": chunk["PERMCO"],
-                    "qualified": common_stock_mask(chunk).astype(np.int8),
-                })
-                permnos = chunk["PERMNO"].astype(np.int64)
-                for permno, group in raw.groupby(permnos.to_numpy(), sort=False):
-                    path = raw_dir / f"{permno}.csv"
-                    group.to_csv(path, mode="a", header=not path.exists(), index=False)
-                qualified = raw["qualified"].astype(bool).to_numpy()
-                if qualified.any():
-                    snap = pd.DataFrame({
-                        "permno": permnos.to_numpy()[qualified],
-                        "permco": chunk["PERMCO"].to_numpy()[qualified],
-                        "date": chunk["date"].to_numpy()[qualified],
-                        "price": raw["prc"].to_numpy()[qualified],
-                        "cap": chunk["DlyCap"].to_numpy()[qualified],
-                    })
-                    snap["month"] = pd.DatetimeIndex(snap["date"]).to_period("M")
-                    snapshots.append(snap.sort_values("date").drop_duplicates(["permno", "month"], keep="last"))
+    for part in source_parts(source):
+        with zipfile.ZipFile(part) as archive:
+            member = next(info for info in archive.infolist() if not info.is_dir())
+            with archive.open(member) as stream:
+                reader = pacsv.open_csv(
+                    stream, read_options=pacsv.ReadOptions(block_size=block_size), convert_options=convert,
+                )
+                snapshots += _split_batches(reader, raw_dir, start, end, counts)
     if not snapshots:
         return pd.DataFrame(columns=["permno", "permco", "date", "price", "cap", "month"]), counts
     frame = pd.concat(snapshots, ignore_index=True)
     frame = frame.sort_values("date").drop_duplicates(["permno", "month"], keep="last")
     return frame.reset_index(drop=True), counts
+
+
+def _split_batches(reader, raw_dir: Path, start: pd.Timestamp, end: pd.Timestamp,
+                   counts: dict) -> list[pd.DataFrame]:
+    """Append one file's rows to the per-PERMNO raw CSVs; return its month-end snapshots."""
+    snapshots: list[pd.DataFrame] = []
+    for batch in reader:
+        chunk = batch.to_pandas()
+        counts["rows_read"] += len(chunk)
+        chunk["date"] = pd.to_datetime(chunk["DlyCalDt"], format="%Y-%m-%d", errors="coerce")
+        chunk = chunk[(chunk["date"] >= start) & (chunk["date"] <= end) & chunk["PERMNO"].notna()]
+        # CIZ adds a row after the last trading day carrying the
+        # delisting return; delisting returns are merged separately
+        # (as in the S&P 500 store), so the extra row would double count.
+        delisting_row = chunk["DlyDelFlg"].astype(str).str.strip().eq("Y")
+        counts["delisting_rows_dropped"] += int(delisting_row.sum())
+        chunk = chunk[~delisting_row]
+        if chunk.empty:
+            continue
+        counts["rows_in_window"] += len(chunk)
+        raw = pd.DataFrame({
+            "date": chunk["date"].dt.strftime("%Y-%m-%d"),
+            "prc": chunk["DlyPrc"].abs(),
+            "open": chunk["DlyOpen"], "high": chunk["DlyHigh"], "low": chunk["DlyLow"],
+            "close": chunk["DlyClose"], "vol": chunk["DlyVol"], "ret": chunk["DlyRet"],
+            "facpr": chunk["DlyFacPrc"], "cap": chunk["DlyCap"], "permco": chunk["PERMCO"],
+            "qualified": common_stock_mask(chunk).astype(np.int8),
+        })
+        permnos = chunk["PERMNO"].astype(np.int64)
+        for permno, group in raw.groupby(permnos.to_numpy(), sort=False):
+            path = raw_dir / f"{permno}.csv"
+            group.to_csv(path, mode="a", header=not path.exists(), index=False)
+        qualified = raw["qualified"].astype(bool).to_numpy()
+        if qualified.any():
+            snap = pd.DataFrame({
+                "permno": permnos.to_numpy()[qualified],
+                "permco": chunk["PERMCO"].to_numpy()[qualified],
+                "date": chunk["date"].to_numpy()[qualified],
+                "price": raw["prc"].to_numpy()[qualified],
+                "cap": chunk["DlyCap"].to_numpy()[qualified],
+            })
+            snap["month"] = pd.DatetimeIndex(snap["date"]).to_period("M")
+            snapshots.append(snap.sort_values("date").drop_duplicates(["permno", "month"], keep="last"))
+    return snapshots
 
 
 def _stage_security(raw_path: Path, permno: int, screens: pd.DataFrame | None,
@@ -235,6 +250,7 @@ def build_crsp_all_qlib(
     macOS writes ``._*`` AppleDouble files beside each CSV.
     ``progress`` is an optional callable receiving short status strings.
     """
+    from .deltas import source_parts
     from .delisting_returns import load_delisting_returns
     from .wrds_adapter import _finish_store
 
@@ -292,6 +308,8 @@ def build_crsp_all_qlib(
         ibes_root, instrument_files,
         {
             "source": str(source),
+            # The base file, then the delta files of later releases read after it.
+            "source_parts": [part.name for part in source_parts(source)],
             "universes": {
                 "crsp_all": "Common stocks (ShareType NS, EQTY/COM, USIncFlg Y, ACOR/CORP) on NYSE/AMEX/NASDAQ, regular-way, active",
                 "crsp_all_p5": f"crsp_all with unadjusted price >= ${min_price:g} at the previous month-end",
