@@ -24,8 +24,13 @@ def _panel(seed=0, n_dates=40, n_inst=12):
     return feats, label
 
 
-def _old_preprocess(features_df, label_df):
-    """Verbatim logic of the pre-change implementation."""
+def _reference_preprocess(features_df, label_df):
+    """Plain pandas statement of the preprocessing.
+
+    Rows whose label is missing stay in the panel: whether a name's future
+    return exists is unknown when its prediction is made. Labels are ranked
+    among the names that have one; a date with a single label ranks it 0.
+    """
     combined_df = pd.concat([features_df, label_df], axis=1)
     feature_cols, label_cols = list(features_df.columns), list(label_df.columns)
     combined_df[feature_cols] = combined_df[feature_cols].fillna(0)
@@ -33,10 +38,9 @@ def _old_preprocess(features_df, label_df):
     for col in feature_cols:
         combined_df[col] = combined_df.groupby(level=0)[col].transform(
             lambda x: (x.rank(pct=True) - 0.5) if len(x) > 1 else 0)
-    combined_df = combined_df.dropna(subset=label_cols)
     for col in label_cols:
         combined_df[col] = combined_df.groupby(level=0)[col].transform(
-            lambda x: (x.rank(pct=True) - 0.5) if len(x) > 1 else 0)
+            lambda x: (x.rank(pct=True) - 0.5) if x.count() > 1 else x * 0)
     return combined_df
 
 
@@ -49,9 +53,32 @@ def _build(feats, label):
     return runner._create_dataset_with_computed_factors({}, feats.astype(np.float32))
 
 
-def test_dataset_preprocessing_matches_original():
+def test_a_missing_future_return_does_not_remove_the_name_from_prediction():
+    feats, label = _panel(2)
+    row = (pd.Timestamp("2011-01-20"), "S03")  # inside the test segment
+    with_return, without_return = label.copy(), label.copy()
+    with_return.loc[row, "LABEL0"] = 0.5
+    without_return.loc[row, "LABEL0"] = np.nan
+    test = ["2011-01-15", "2011-03-31"]
+    known = _build(feats, with_return).handler.fetch(test, col_set="feature")
+    unknown = _build(feats, without_return).handler.fetch(test, col_set="feature")
+    assert row in unknown.index
+    pd.testing.assert_frame_equal(known, unknown)
+
+
+def test_a_date_with_one_known_label_ranks_it_zero():
+    feats, label = _panel(3)
+    day = pd.Timestamp("2010-12-01")
+    label.loc[(day, slice(None)), "LABEL0"] = np.nan
+    label.loc[(day, "S05"), "LABEL0"] = 0.3
+    got = _build(feats, label).handler._data.loc[day, ("label", "LABEL0")]
+    assert got.loc["S05"] == 0.0
+    assert got.drop("S05").isna().all()
+
+
+def test_dataset_preprocessing_matches_reference():
     feats, label = _panel()
-    expected = _old_preprocess(feats.astype(np.float32), label)
+    expected = _reference_preprocess(feats.astype(np.float32), label)
     dataset = _build(feats, label)
     got = dataset.handler._data
     pd.testing.assert_index_equal(got.index, expected.index)

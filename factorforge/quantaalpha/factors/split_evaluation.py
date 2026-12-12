@@ -6,6 +6,7 @@ LLM feedback or evolution selection.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -17,7 +18,26 @@ import numpy as np
 import pandas as pd
 
 from quantaalpha.backtest.asset_pricing import flatten_asset_pricing, regress_asset_pricing
-from quantaalpha.backtest.long_short_analytics import calculate_industry_aware_analytics
+from quantaalpha.backtest.long_short_analytics import (
+    calculate_industry_aware_analytics,
+    compact_cost_sensitivity,
+    label_horizon,
+)
+from quantaalpha.factors import held_out_results
+from quantaalpha.factors.signal_cache import (
+    formula_revision,
+    h5_is_current,
+    resolve_store,
+    scope_from_env,
+    signal_cache_path,
+    store_and_market,
+)
+
+FACTOR_CACHE_DIR = Path("data") / "results" / "factor_cache"
+# The universe's fields and every member's realized label over one split
+# window: the same for every factor scored on that store, universe and window.
+# Kept in one folder per store build, named as the factor cache's folders are.
+SPLIT_INPUTS_DIR = Path("data") / "results" / "split_inputs"
 
 
 SPLIT_ENV = {
@@ -25,6 +45,90 @@ SPLIT_ENV = {
     "valid": ("VALID_START_DATE", "VALID_END_DATE"),
     "test": ("TEST_START_DATE", "TEST_END_DATE"),
 }
+
+# Bump when the evaluation method itself changes (label, analytics, eligibility
+# rules) so every saved split result is recomputed once.
+# 2: a split is scored only on returns realized inside it; US uses ret_total.
+# 3: P&L is dated on the session its return is earned (t+2), not the signal
+#    date, so Fama-French regressions and curves line up with the factors.
+SPLIT_EVALUATION_VERSION = "3"
+
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+
+
+def _split_frequencies(env: dict[str, str]) -> list[str]:
+    raw = env.get("MINING_EVALUATION_FREQUENCIES", "day,week,month")
+    return [
+        item.strip().lower() for item in str(raw).split(",")
+        if item.strip().lower() in {"day", "week", "month"}
+    ] or ["day", "week", "month"]
+
+
+def split_settings(env: dict[str, str], project_root: str | Path | None = None) -> dict[str, Any]:
+    """Every input, other than the split's dates and the formula, that shapes its metrics.
+
+    Values are parsed exactly as ``evaluate_factor_split`` parses them, so a
+    default and the same value written out ("0.1" vs "0.10") give one key.
+    """
+    from quantaalpha.market.profile import get_market_profile, realized_return_expression
+
+    env = dict(env)
+    profile = get_market_profile(env)
+    provider, _ = store_and_market(env)
+
+    def flag(key: str, default: str) -> bool:
+        return str(env.get(key, default)).lower() in _TRUE_VALUES
+
+    wrds_root = str(env.get("WRDS_ROOT", "")).strip()
+    settings: dict[str, Any] = {
+        "version": SPLIT_EVALUATION_VERSION,
+        # Store path, universe and store build, as the signal cache uses.
+        "scope": scope_from_env(env, project_root),
+        "mode": profile.mode,
+        # Adding ret_total to a store does not change its build id.
+        "label": realized_return_expression(
+            profile, resolve_store(provider, project_root) if provider else None
+        ),
+        "frequencies": _split_frequencies(env),
+        "quantile": float(env.get("LONG_SHORT_QUANTILE", "0.1")),
+        "minPositions": int(env.get("LONG_SHORT_MIN_POSITIONS", "20")),
+        "transactionCost": float(env.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
+        "borrowRate": float(env.get("LONG_SHORT_BORROW_RATE", "0")),
+        "assetPricing": profile.mode == "us" and bool(wrds_root) and Path(wrds_root).exists(),
+    }
+    if profile.mode == "cn":
+        settings["filters"] = {
+            "excludeSt": flag("CN_EXCLUDE_ST", "true"),
+            "excludeNewStocks": flag("CN_EXCLUDE_NEW_STOCKS", "true"),
+            "newStockMinTradingDays": float(env.get("CN_NEW_STOCK_MIN_TRADING_DAYS", "375")),
+            "excludeChiNext": flag("CN_EXCLUDE_CHINEXT", "false"),
+            "excludeStar": flag("CN_EXCLUDE_STAR", "false"),
+            "excludeBse": flag("CN_EXCLUDE_BSE", "false"),
+        }
+    elif profile.mode == "crypto":
+        settings["filters"] = {"minListingDays": float(env.get("CRYPTO_MIN_LISTING_DAYS", "90"))}
+    return settings
+
+
+def split_settings_key(env: dict[str, str], project_root: str | Path | None = None) -> str:
+    """Hash of ``split_settings``; a saved split result is reused only under the same key."""
+    canonical = json.dumps(split_settings(env, project_root), sort_keys=True)
+    return hashlib.md5(canonical.encode()).hexdigest()
+
+
+def split_result_is_current(
+    result: Any, *, expression: str, start: Any, end: Any, settings_key: str | None,
+) -> bool:
+    """A saved split result is reused only for the same formula, window and settings."""
+    return (
+        isinstance(result, dict)
+        and result.get("settingsKey") == settings_key
+        and result.get("formulaRevision", "") == formula_revision(expression)
+        and str(result.get("startDate")) == str(start)
+        and str(result.get("endDate")) == str(end)
+        # Results saved before cost sensitivity existed are computed once more.
+        and "costSensitivity" in result
+    )
 
 
 def _normalize_signal(value: Any) -> pd.Series:
@@ -113,15 +217,49 @@ def _calculate_signal_from_expression(
     if result is None or result.dropna().empty:
         raise ValueError("因子公式解析或计算失败，未产生任何有限值")
     result = _normalize_signal(result)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    # The expression-only key is the stable factor-library cache used by
-    # split evaluation, correlation heatmaps and cleanup reference tracking.
-    stable_cache = cache_dir / f"{hashlib.md5(expression.encode()).hexdigest()}.pkl"
+    # The stable cache used by split evaluation, correlation heatmaps and
+    # cleanup reference tracking, one folder per store, universe and build.
+    stable_cache = _stable_cache_path(expression, project_root, environment)
+    stable_cache.parent.mkdir(parents=True, exist_ok=True)
     result.to_pickle(stable_cache)
     # Also persist the dataset-scoped key used by independent backtests.
     calculator._save_to_cache(expression, result)
     factor.setdefault("cache_location", {})["recomputed_cache_path"] = str(stable_cache)
     return result
+
+
+def _stable_cache_path(expression: str, project_root: Path, environment: dict[str, str]) -> Path:
+    scope = scope_from_env(environment, project_root)
+    return signal_cache_path(Path(project_root) / FACTOR_CACHE_DIR, scope, expression)
+
+
+@functools.lru_cache(maxsize=16)
+def _instrument_file_end(path: str, modified: float) -> pd.Timestamp | None:
+    ends = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 3 and parts[2]:
+                ends.append(parts[2])
+    return pd.Timestamp(max(ends)) if ends else None
+
+
+def _universe_end(environment: dict[str, str], project_root: Path) -> pd.Timestamp | None:
+    """The last date any name is in the universe, from the store's instruments file.
+
+    A store's stock data can stop before a split's configured end (a CRSP
+    release that ends 2025-09-30 under a test split ending 2025-12-31). A
+    signal computed on that store ends there too, so the cached signal is
+    complete once it reaches this date. None if the file is unreadable.
+    """
+    provider, market = store_and_market(environment)
+    if not provider or not market:
+        return None
+    path = resolve_store(provider, project_root) / "instruments" / f"{str(market).lower()}.txt"
+    try:
+        return _instrument_file_end(str(path), path.stat().st_mtime)
+    except (OSError, ValueError):
+        return None
 
 
 def _signal_from_factor(
@@ -132,12 +270,14 @@ def _signal_from_factor(
     expression = str(factor.get("factor_expression", "")).strip()
     candidates: list[Path] = []
     if expression:
-        candidates.append(
-            project_root / "data" / "results" / "factor_cache"
-            / f"{hashlib.md5(expression.encode()).hexdigest()}.pkl"
-        )
-    result_h5 = (factor.get("cache_location") or {}).get("result_h5_path")
-    if result_h5:
+        candidates.append(_stable_cache_path(expression, project_root, environment))
+    location = factor.get("cache_location") or {}
+    result_h5 = location.get("result_h5_path")
+    provider, _ = store_and_market(environment)
+    if h5_is_current(
+        result_h5, provider, project_root, expression=expression,
+        cached_revision=location.get("formula_revision", ""),
+    ):
         candidates.append(Path(result_h5))
     source = next((path for path in candidates if path.exists()), None)
     if source is not None:
@@ -150,6 +290,12 @@ def _signal_from_factor(
                 or environment.get("VALID_END_DATE")
                 or available.index.get_level_values("datetime").max()
             )
+            # Never ask for dates the store has no data for: a recomputed
+            # signal would stop at the same date, so the cache would always
+            # look short and be rebuilt on every evaluation.
+            universe_end = _universe_end(environment, project_root)
+            if universe_end is not None:
+                required_end = min(required_end, universe_end)
             if not available.empty:
                 cache_end = available.index.get_level_values("datetime").max()
                 if pd.Timestamp(cache_end) >= required_end - pd.Timedelta(days=7):
@@ -177,10 +323,44 @@ def ensure_factor_signal_cache(
     qlib.init(provider_uri=provider, region=qlib_region(profile))
     _signal_from_factor(factor, project_root, env)
     expression = str(factor.get("factor_expression", "")).strip()
-    return str(
-        project_root / "data" / "results" / "factor_cache"
-        / f"{hashlib.md5(expression.encode()).hexdigest()}.pkl"
-    )
+    return str(_stable_cache_path(expression, project_root, env))
+
+
+def _split_inputs_path(project_root: Path, environment: dict[str, str],
+                       fields: list[str], start: Any, end: Any) -> Path:
+    scope = scope_from_env(environment, project_root)
+    key = hashlib.md5(json.dumps([list(fields), str(start), str(end)]).encode()).hexdigest()
+    return Path(project_root) / SPLIT_INPUTS_DIR / scope / f"{key}.pkl"
+
+
+def _split_inputs(read: Any, project_root: Path, environment: dict[str, str],
+                  fields: list[str], start: Any, end: Any) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """``read()``'s (universe fields, held returns), kept on disk per store build and window.
+
+    Every factor of a library is scored on the same rows, so after the first
+    evaluation of a window they are read back as Qlib returned them instead
+    of being loaded from the store again. A rebuilt store starts a new folder.
+    """
+    try:
+        path = _split_inputs_path(project_root, environment, fields, start, end)
+    except (OSError, ValueError):
+        return read()
+    try:
+        cached = pd.read_pickle(path)
+        return cached["frame"], cached["held"]
+    except FileNotFoundError:
+        pass
+    except Exception:
+        path.unlink(missing_ok=True)  # unreadable: read the store again
+    frame, held = read()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+        pd.to_pickle({"frame": frame, "held": held}, temp)
+        temp.replace(path)
+    except OSError:
+        pass
+    return frame, held
 
 
 def _compact_curves(analytics: dict[str, Any], max_points: int = 600) -> dict[str, Any]:
@@ -255,6 +435,25 @@ def _json_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
     return output
 
 
+def _cached_result(factor: dict[str, Any], factor_id: str, split: str,
+                   library_path: str | Path, project_root: str | Path) -> Any:
+    """The saved result of one split: test from the held-out store, others from the library record."""
+    if split == "test":
+        return held_out_results.read(project_root, library_path, factor_id)
+    return (factor.get("split_results") or {}).get(split)
+
+
+def _keep_result(factor: dict[str, Any], factor_id: str, split: str, result: dict[str, Any],
+                 library_path: str | Path, project_root: str | Path) -> None:
+    """Save one split's result. A test result never goes into the library record mining reads."""
+    stored = factor.setdefault("split_results", {})
+    stored.pop("test", None)  # left there by an older version
+    if split == "test":
+        held_out_results.write(project_root, library_path, factor_id, result)
+    else:
+        stored[split] = result
+
+
 def evaluate_factor_split(
     library_path: str | Path,
     factor_id: str,
@@ -276,7 +475,6 @@ def evaluate_factor_split(
     if factor_id not in factors:
         raise KeyError(f"Factor not found: {factor_id}")
     factor = factors[factor_id]
-    stored = factor.setdefault("split_results", {})
     env = dict(os.environ)
     env.update(environment or {})
     start_key, end_key = SPLIT_ENV[split]
@@ -297,35 +495,40 @@ def evaluate_factor_split(
     profile = get_market_profile(env)
     qlib.init(provider_uri=provider, region=qlib_region(profile))
 
-    cached = stored.get(split)
+    cached = _cached_result(factor, factor_id, split, library_path, project_root)
+    revision = formula_revision(factor.get("factor_expression", ""))
+    settings = split_settings(env, project_root)
+    settings_key = split_settings_key(env, project_root)
+    cache_is_current = split_result_is_current(
+        cached, expression=factor.get("factor_expression", ""), start=start, end=end,
+        settings_key=settings_key,
+    )
     library_metadata = payload.setdefault("metadata", {})
     benchmark_records = library_metadata.setdefault("benchmark_curves", {})
     benchmark_record = benchmark_records.get(split)
     benchmark_changed = False
     if profile.mode == "us":
+        # The benchmark is read from the same store, so a rebuild refreshes it.
         if not (
             isinstance(benchmark_record, dict)
             and str(benchmark_record.get("startDate")) == str(start)
             and str(benchmark_record.get("endDate")) == str(end)
+            and benchmark_record.get("scope") == settings["scope"]
             and isinstance(benchmark_record.get("curve"), list)
             and benchmark_record.get("curve")
         ):
-            legacy_curve = cached.get("benchmarkCurve") if isinstance(cached, dict) else None
+            legacy_curve = cached.get("benchmarkCurve") if cache_is_current else None
             benchmark_record = {
                 "startDate": start,
                 "endDate": end,
+                "scope": settings["scope"],
                 "label": "S&P 500",
                 "curve": legacy_curve or _benchmark_curve(D, start, end),
             }
             benchmark_records[split] = benchmark_record
             benchmark_changed = True
 
-    if (
-        not force
-        and isinstance(cached, dict)
-        and str(cached.get("startDate")) == str(start)
-        and str(cached.get("endDate")) == str(end)
-    ):
+    if not force and cache_is_current:
         # Keep one benchmark per library/split instead of duplicating the same
         # curve in every factor record.
         if "benchmarkCurve" in cached or "benchmarkLabel" in cached:
@@ -342,27 +545,37 @@ def evaluate_factor_split(
 
     instruments = D.instruments(profile.instrument)
     market_fields = profile.qlib_classification_fields + eligibility_fields(profile)
-    label_expression = "Ref($close, -2) / Ref($close, -1) - 1"
+    label_expression = settings["label"]
+    # The label at t is realized two sessions later. Signals on the split's
+    # last two sessions would be scored on returns from after the split (for
+    # validation, from the test period), so they are not scored.
+    from quantaalpha.backtest.calendar_guard import last_labelled_signal_date, read_calendar
+    calendar = read_calendar(resolve_store(provider, project_root))
+    if not calendar:
+        raise ValueError(f"无法读取交易日历: {provider}/calendars/day.txt")
+    label_end = last_labelled_signal_date(end, calendar)
+    if label_end < str(start):
+        raise ValueError(f"{split} 区间短于标签期限（2 个交易日）")
     fields = [label_expression, *market_fields]
-    frame = D.features(instruments, fields, start_time=start, end_time=end, freq="day")
-    if frame.empty:
-        raise ValueError(f"{split} 区间没有可用的 {profile.name} 数据")
+
+    def read_split_inputs() -> tuple[pd.DataFrame, pd.DataFrame]:
+        frame = D.features(instruments, fields, start_time=start, end_time=label_end, freq="day")
+        if frame.empty:
+            raise ValueError(f"{split} 区间没有可用的 {profile.name} 数据")
+        # Held names keep earning returns after they leave the universe.
+        return frame, load_held_returns(D, profile.instrument, label_expression, start, label_end)
+
+    frame, held = _split_inputs(read_split_inputs, project_root, env, fields, start, label_end)
     frame.columns = ["label", *[field[1:] for field in market_fields]]
-    # Held names keep earning returns after they leave the universe.
-    held = load_held_returns(D, profile.instrument, label_expression, start, end)
     realized = held.iloc[:, 0] if not held.empty else frame["label"]
     signal = _signal_from_factor(factor, project_root, env)
     dates = signal.index.get_level_values("datetime")
-    signal = signal[(dates >= pd.Timestamp(start)) & (dates <= pd.Timestamp(end))]
+    signal = signal[(dates >= pd.Timestamp(start)) & (dates <= pd.Timestamp(label_end))]
     signal = apply_market_eligibility(signal, frame, env)
     if signal.dropna().empty:
         raise ValueError(f"该因子在 {split} 区间没有可用信号")
 
-    raw_frequencies = env.get("MINING_EVALUATION_FREQUENCIES", "day,week,month")
-    frequencies = [
-        item.strip().lower() for item in raw_frequencies.split(",")
-        if item.strip().lower() in {"day", "week", "month"}
-    ] or ["day", "week", "month"]
+    frequencies = _split_frequencies(env)
     _, analytics, group_analytics, metrics = calculate_industry_aware_analytics(
         signal,
         realized,
@@ -375,6 +588,10 @@ def evaluate_factor_split(
         min_positions=int(env.get("LONG_SHORT_MIN_POSITIONS", "20")),
         transaction_cost=float(env.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
         short_borrow_rate=float(env.get("LONG_SHORT_BORROW_RATE", "0")),
+        # P&L is dated on the session its return is earned, as the
+        # Fama-French factors are.
+        label_horizon=label_horizon(label_expression),
+        calendar=calendar,
     )
     if profile.mode == "crypto" and "funding_rate" in frame:
         from quantaalpha.data.binance_futures_adapter import funding_sensitivity
@@ -410,14 +627,22 @@ def evaluate_factor_split(
         "split": split,
         "startDate": start,
         "endDate": end,
+        "lastScoredDate": label_end,
         "metrics": _json_metrics(metrics),
+        "formulaRevision": revision,
+        "settingsKey": settings_key,
+        "settings": settings,
         "decileCurves": _compact_curves(analytics),
+        "costSensitivity": compact_cost_sensitivity(
+            analytics, base_cost=float(env.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
+        ),
         "computedAt": pd.Timestamp.now(tz="UTC").isoformat(),
         "selectionUse": split == "valid",
         "heldOut": split == "test",
     }
-    stored[split] = result
-    factor.setdefault("statistics_metadata", {})["display_default_split"] = "test"
+    _keep_result(factor, factor_id, split, result, library_path, project_root)
+    # The factor page opens on validation; the test period is opened by hand.
+    factor.setdefault("statistics_metadata", {})["display_default_split"] = "valid"
     _save_library_payload(library_path, payload)
     return {
         **result,

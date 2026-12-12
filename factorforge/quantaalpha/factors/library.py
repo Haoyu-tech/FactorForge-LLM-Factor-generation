@@ -16,10 +16,10 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FACTOR_CACHE_DIR = os.environ.get(
-    "FACTOR_CACHE_DIR",
-    "data/results/factor_cache",
-)
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+# Relative paths are anchored to the project root, not the working directory:
+# the backend runs from frontend-v2/, where "data/results/..." does not exist.
+DEFAULT_FACTOR_CACHE_DIR = str(PROJECT_ROOT / os.environ.get("FACTOR_CACHE_DIR", "data/results/factor_cache"))
 
 
 def _decode_library_text(text: str) -> dict:
@@ -134,13 +134,9 @@ class FactorLibraryManager:
         library_metadata = self.data.setdefault("metadata", {})
         library_metadata["market_mode"] = market_mode
         library_metadata["market"] = market
-        library_metadata["scope_label"] = {
-            "sp500": "S&P 500",
-            "csi300": "沪深300",
-            "csi500": "中证500",
-            "sme_composite": "中小综指",
-            "binance_usdm": "Binance USDT 永续",
-        }.get(market, market)
+        from quantaalpha.factors.signal_cache import formula_revision
+        from quantaalpha.market.universes import MARKET_LABELS
+        library_metadata["scope_label"] = MARKET_LABELS.get(market, market)
         split_windows = {
             "train": [os.environ.get("TRAIN_START_DATE"), os.environ.get("TRAIN_END_DATE")],
             "valid": [os.environ.get("VALID_START_DATE"), os.environ.get("VALID_END_DATE")],
@@ -158,6 +154,10 @@ class FactorLibraryManager:
             "exclude_bse": os.environ.get("CN_EXCLUDE_BSE", "false"),
             "new_stock_min_trading_days": os.environ.get("CN_NEW_STOCK_MIN_TRADING_DAYS", "375"),
         }
+        from quantaalpha.research.trial_ledger import admission_scope, scope_key
+        # Which trial ledger counted this library's candidates (data/ledger/).
+        library_metadata["trial_ledger"] = f"trials_{scope_key(admission_scope())}.jsonl"
+        admission_blocks = getattr(experiment, "admission", None) or {}
         backtest_results = self._extract_backtest_results(experiment)
         feedback_dict = self._extract_feedback(feedback)
         sub_tasks = getattr(experiment, "sub_tasks", []) or []
@@ -198,6 +198,7 @@ class FactorLibraryManager:
                     }
                     if h5_file.exists():
                         cache_location["result_h5_path"] = str(h5_file)
+                        cache_location["formula_revision"] = formula_revision(factor_expr)
                     else:
                         logger.warning(
                             f"result.h5 missing for {factor_name} ({h5_file}), will recompute from expression in backtest"
@@ -229,6 +230,9 @@ class FactorLibraryManager:
                     "created_at": datetime.now().isoformat(),
                 },
                 "backtest_results": factor_metrics,
+                # Admission-test result (backtest.admission): status, t, the bar
+                # and N it faced, and its score against the JKP characteristics.
+                "admission": admission_blocks.get(factor_name) or {},
                 "statistics_metadata": {
                     "scope": "single_factor",
                     "evaluation_split": getattr(experiment, "evaluation_split", "validation"),
@@ -242,6 +246,8 @@ class FactorLibraryManager:
                     "schema_version": "2.1",
                 },
                 "decile_curves": self._factor_decile_curves(experiment, factor_name),
+                # Net performance of each leg at 3-100 bp one-way costs.
+                "cost_sensitivity": self._factor_cost_sensitivity(experiment, factor_name),
                 "llm_explanation": self._factor_llm_explanation(feedback_dict, factor_name),
                 "feedback": feedback_dict,
             }
@@ -249,7 +255,7 @@ class FactorLibraryManager:
             self.data["factors"][factor_id] = factor_entry
 
             if factor_expr and cache_location.get("result_h5_path"):
-                self._sync_h5_to_md5_cache(factor_expr, cache_location["result_h5_path"])
+                self._sync_h5_to_signal_cache(factor_expr, cache_location["result_h5_path"])
 
         self._save()
         logger.info(
@@ -257,23 +263,39 @@ class FactorLibraryManager:
         )
 
     @staticmethod
-    def _sync_h5_to_md5_cache(factor_expression: str, h5_path: str,
-                                cache_dir: Optional[str] = None) -> bool:
-        """Sync factor values from result.h5 to MD5 cache dir (.pkl). Returns True on success."""
-        cache_dir = Path(cache_dir or DEFAULT_FACTOR_CACHE_DIR)
-        h5_file = Path(h5_path)
+    def _library_scope(library_path: str, data: dict,
+                       environment: Optional[dict] = None) -> tuple[str, str]:
+        """(cache scope, store) of a library, from its market and the store that serves it."""
+        from quantaalpha.factors.signal_cache import cache_scope, library_store_env, store_and_market
 
+        env = library_store_env(library_path, data, environment or dict(os.environ), PROJECT_ROOT)
+        store, market = store_and_market(env)
+        return cache_scope(store, market, PROJECT_ROOT), store
+
+    @staticmethod
+    def _sync_h5_to_signal_cache(factor_expression: str, h5_path: str,
+                                 cache_dir: Optional[str] = None) -> bool:
+        """Copy a mining run's factor values (result.h5) into the stable cache.
+
+        Runs in the mining process, whose QLIB_DATA_DIR and QLIB_MARKET name the
+        store and universe the values were computed on.
+        """
+        from quantaalpha.factors.signal_cache import scope_from_env, signal_cache_path
+
+        h5_file = Path(h5_path)
         if not h5_file.exists():
             return False
-
-        md5_key = hashlib.md5(factor_expression.encode()).hexdigest()
-        pkl_file = cache_dir / f"{md5_key}.pkl"
-
+        try:
+            scope = scope_from_env(os.environ)
+        except ValueError as e:
+            logger.debug(f"No factor cache scope for this run: {e}")
+            return False
+        pkl_file = signal_cache_path(cache_dir or DEFAULT_FACTOR_CACHE_DIR, scope, factor_expression)
         if pkl_file.exists():
             return True
 
         try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            pkl_file.parent.mkdir(parents=True, exist_ok=True)
             result = pd.read_hdf(str(h5_file))
             result.to_pickle(pkl_file)
             logger.debug(f"Synced factor cache -> {pkl_file.name}")
@@ -284,7 +306,8 @@ class FactorLibraryManager:
 
     @staticmethod
     def check_cache_status(library_path: str,
-                           cache_dir: Optional[str] = None) -> dict:
+                           cache_dir: Optional[str] = None,
+                           environment: Optional[dict] = None) -> dict:
         """Check cache status for each factor in library. Returns:
             {
                 "total": int,
@@ -294,10 +317,13 @@ class FactorLibraryManager:
                 "factors": [ { "factor_id", "factor_name", "status" }, ... ]
             }
         """
+        from quantaalpha.factors.signal_cache import h5_is_current, signal_cache_path
+
         cache_dir = Path(cache_dir or DEFAULT_FACTOR_CACHE_DIR)
 
         with open(library_path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        scope, store = FactorLibraryManager._library_scope(library_path, data, environment)
 
         factors = data.get("factors", {})
         total = len(factors)
@@ -312,14 +338,15 @@ class FactorLibraryManager:
             h5_path = cloc.get("result_h5_path", "")
 
             status = "need_compute"
-            # Check h5 cache
-            if h5_path and Path(h5_path).exists():
+            # A mining run's values count only if computed on the current store build.
+            if h5_is_current(
+                h5_path, store, PROJECT_ROOT, expression=expr,
+                cached_revision=cloc.get("formula_revision", ""),
+            ):
                 status = "h5_cached"
                 h5_cached += 1
-            # Check MD5 cache
             elif expr:
-                md5_key = hashlib.md5(expr.encode()).hexdigest()
-                if (cache_dir / f"{md5_key}.pkl").exists():
+                if signal_cache_path(cache_dir, scope, expr).exists():
                     status = "md5_cached"
                     md5_cached += 1
 
@@ -342,15 +369,19 @@ class FactorLibraryManager:
 
     @staticmethod
     def warm_cache_from_json(library_path: str,
-                             cache_dir: Optional[str] = None) -> dict:
+                             cache_dir: Optional[str] = None,
+                             environment: Optional[dict] = None) -> dict:
         """Walk factor library JSON and sync all available result.h5 to MD5 cache dir. Returns:
             { "total": int, "synced": int, "skipped": int, "failed": int,
               "already_cached": int, "no_source": int }
         """
+        from quantaalpha.factors.signal_cache import h5_is_current, signal_cache_path
+
         cache_dir_path = Path(cache_dir or DEFAULT_FACTOR_CACHE_DIR)
 
         with open(library_path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        scope, store = FactorLibraryManager._library_scope(library_path, data, environment)
 
         factors = data.get("factors", {})
         synced = 0
@@ -369,20 +400,23 @@ class FactorLibraryManager:
                 skipped += 1
                 continue
 
-            md5_key = hashlib.md5(expr.encode()).hexdigest()
-            pkl_file = cache_dir_path / f"{md5_key}.pkl"
+            pkl_file = signal_cache_path(cache_dir_path, scope, expr)
 
             if pkl_file.exists():
                 already_cached += 1
                 skipped += 1
                 continue
 
-            if not Path(h5_path).exists():
+            # Missing, or computed on a store that has since been rebuilt.
+            if not h5_is_current(
+                h5_path, store, PROJECT_ROOT, expression=expr,
+                cached_revision=cloc.get("formula_revision", ""),
+            ):
                 failed += 1
                 continue
 
             try:
-                cache_dir_path.mkdir(parents=True, exist_ok=True)
+                pkl_file.parent.mkdir(parents=True, exist_ok=True)
                 result = pd.read_hdf(str(h5_path))
                 result.to_pickle(pkl_file)
                 synced += 1
@@ -438,6 +472,18 @@ class FactorLibraryManager:
             if frequency_curves:
                 output[frequency] = frequency_curves
         return output
+
+    @staticmethod
+    def _factor_cost_sensitivity(experiment, factor_name: str) -> dict:
+        """Compact cost-sensitivity curves and statistics of one factor's portfolio legs."""
+        from quantaalpha.backtest.long_short_analytics import compact_cost_sensitivity
+
+        safe_name = str(factor_name).replace(".", "_").replace(" ", "_")
+        all_factor_analytics = getattr(experiment, "factor_portfolio_analytics", {}) or {}
+        return compact_cost_sensitivity(
+            all_factor_analytics.get(safe_name, {}),
+            base_cost=float(os.environ.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
+        )
 
     @staticmethod
     def _factor_backtest_results(results: dict, factor_name: str) -> dict:

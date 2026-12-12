@@ -62,16 +62,6 @@ def KURT(df:pd.DataFrame):
     return df.groupby('datetime').transform(lambda x: kurtosis(x.dropna(), fisher=True, nan_policy='omit') if len(x.dropna()) >= 4 else np.nan)
 
 @datatype_adapter
-def MAX(df:pd.DataFrame):
-    """Cross-sectional max."""
-    return df.groupby('datetime').max()
-
-@datatype_adapter
-def MIN(df:pd.DataFrame):
-    """Cross-sectional min."""
-    return df.groupby('datetime').min()
-
-@datatype_adapter
 def MEDIAN(df:pd.DataFrame):
     """Cross-sectional median, broadcast back to every stock row."""
     return df.groupby('datetime').transform('median')
@@ -161,23 +151,30 @@ def TS_ARGMIN(df: pd.DataFrame, p: int = 5):
 
 
 
-def MAX(x:pd.DataFrame, y:pd.DataFrame, z:pd.DataFrame=None):
-    """Element-wise max of DataFrames."""
+def MAX(x, y=None, z=None):
+    """MAX(A): cross-sectional max of A on each day, given to every stock.
+    MAX(A, B[, C]): element-wise max; B and C may be numbers.
+
+    One function for both forms: two definitions under one name left only
+    the second, so the documented MAX(A) raised a TypeError.
+    """
+    if y is None:
+        return x.groupby('datetime').transform('max')
     if z is None:
         return np.maximum(x, y)
-    else:
-        return np.maximum(np.maximum(x, y), z)
+    return np.maximum(np.maximum(x, y), z)
 
 
-
-
-def MIN(x:pd.DataFrame, y:pd.DataFrame, z:pd.DataFrame=None):
-    """Element-wise min of DataFrames.""" 
+def MIN(x, y=None, z=None):
+    """MIN(A): cross-sectional min of A on each day, given to every stock.
+    MIN(A, B[, C]): element-wise min; B and C may be numbers.
+    """
+    if y is None:
+        return x.groupby('datetime').transform('min')
     if z is None:
         return np.minimum(x, y)
-    else:
-        return np.minimum(np.minimum(x, y), z)
-    
+    return np.minimum(np.minimum(x, y), z)
+
 
 
 @datatype_adapter
@@ -630,11 +627,14 @@ def SQRT(df: pd.DataFrame):
     return df.apply(np.sqrt)
 
 @datatype_adapter
-def LOG(df:pd.DataFrame):
-    """Natural logarithm."""
-    if isinstance(df, int):
-        return np.log(df)
-    return (df+1).apply(np.log)
+def LOG(df: pd.DataFrame):
+    """Natural logarithm of each input value."""
+    return np.log(df)
+
+@datatype_adapter
+def LOG1P(df: pd.DataFrame):
+    """ln(1 + x) of each input value, e.g. a log return from a simple return."""
+    return np.log1p(df)
 
 @datatype_adapter
 def INV(df: pd.DataFrame):

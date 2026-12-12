@@ -12,7 +12,7 @@ from quantaalpha.core.utils import cache_with_pickle, multiprocessing_wrapper
 from quantaalpha.factors.coder.config import FACTOR_COSTEER_SETTINGS
 from quantaalpha.backtest.long_short_analytics import (
     calculate_multi_frequency_analytics, flatten_analytics, calculate_ic_metrics,
-    calculate_industry_aware_analytics,
+    calculate_industry_aware_analytics, label_horizon,
 )
 from quantaalpha.backtest.asset_pricing import regress_asset_pricing, flatten_asset_pricing
 from quantaalpha.backtest.calendar_guard import mining_evaluation_split
@@ -33,9 +33,26 @@ def _mining_evaluation_window():
 
     Validation is the safe default. Test is reserved for a frozen final
     evaluation and must not be used by the evolutionary loop.
+
+    The window ends at the last signal date whose label is realized by the
+    validation end. A signal on the validation end itself is scored on the
+    return two sessions later, which belongs to the test period.
     """
+    from quantaalpha.backtest.calendar_guard import last_labelled_signal_date, read_calendar
+
     split = mining_evaluation_split()
-    return split, os.environ.get("VALID_START_DATE"), os.environ.get("VALID_END_DATE")
+    start, end = os.environ.get("VALID_START_DATE"), os.environ.get("VALID_END_DATE")
+    provider = os.environ.get("QLIB_DATA_DIR")
+    calendar = read_calendar(provider)
+    if not calendar:
+        raise ValueError(
+            f"Cannot read the trading calendar of QLIB_DATA_DIR={provider!r}; without it "
+            "mining cannot keep test-period returns out of the validation score"
+        )
+    label_end = last_labelled_signal_date(end, calendar)
+    if label_end < str(start):
+        raise ValueError(f"Validation window {start} to {end} is shorter than the label horizon")
+    return split, start, label_end
 
 
 # class QlibFactorExpWorkspace:
@@ -221,14 +238,14 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
             from qlib.data import D
             from quantaalpha.market.profile import (
                 apply_market_eligibility, eligibility_fields, get_market_profile, qlib_region,
-                load_held_returns,
+                load_held_returns, realized_return_expression,
             )
 
             profile = get_market_profile()
             provider_uri = os.environ.get("QLIB_DATA_DIR")
             qlib.init(provider_uri=provider_uri, region=qlib_region(profile))
             instruments = D.instruments(profile.instrument)
-            label_expression = "Ref($close, -2) / Ref($close, -1) - 1"
+            label_expression = realized_return_expression(profile, provider_uri)
             evaluation_split, evaluation_start, evaluation_end = _mining_evaluation_window()
             # Held names keep earning returns after leaving the universe.
             realized_frame = load_held_returns(
@@ -237,6 +254,12 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
             if realized_frame.empty:
                 raise FactorEmptyError(f"No {profile.name} {evaluation_split}-period returns available for single-factor evaluation")
             realized = realized_frame.iloc[:, 0].rename("label")
+            # P&L is dated on the session its return is earned (t+2), as the
+            # Fama-French factors are.
+            pnl_dating = {
+                "label_horizon": label_horizon(label_expression),
+                "calendar": D.calendar(start_time=evaluation_start, freq="day"),
+            }
             market_fields = profile.qlib_classification_fields + eligibility_fields(profile)
             industry_frame = D.features(
                 instruments, market_fields, start_time=evaluation_start,
@@ -269,6 +292,7 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
                     min_positions=int(os.environ.get("LONG_SHORT_MIN_POSITIONS", "20")),
                     transaction_cost=float(os.environ.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
                     short_borrow_rate=float(os.environ.get("LONG_SHORT_BORROW_RATE", "0")),
+                    **pnl_dating,
                 )
                 if profile.mode == "crypto" and "funding_rate" in industry_frame:
                     from quantaalpha.data.binance_futures_adapter import funding_sensitivity
@@ -364,18 +388,29 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
                 from qlib.data import D
                 from quantaalpha.market.profile import (
                     apply_market_eligibility, eligibility_fields, get_market_profile,
-                    load_held_returns,
+                    load_held_returns, realized_return_expression,
                 )
                 profile = get_market_profile()
                 instruments = D.instruments(profile.instrument)
                 # label.pkl stops at each name's universe exit; held names
                 # keep earning returns until the next rebalance.
+                label_expression = realized_return_expression(profile, os.environ.get("QLIB_DATA_DIR"))
                 held = load_held_returns(
-                    D, profile.instrument, "Ref($close, -2) / Ref($close, -1) - 1",
-                    evaluation_start, evaluation_end,
+                    D, profile.instrument, label_expression, evaluation_start, evaluation_end,
                 )
                 if not held.empty:
                     realized = held.iloc[:, 0].rename("label")
+                else:
+                    # Qlib's label.pkl runs to the end of its segment.
+                    realized_dates = realized.index.get_level_values("datetime")
+                    realized = realized[pd.to_datetime(realized_dates) <= pd.Timestamp(evaluation_end)]
+                # P&L is dated on the session its return is earned (t+2), as the
+                # Fama-French factors are. label.pkl's template label
+                # Ref($close, -2)/Ref($close, -1) - 1 has the same horizon.
+                pnl_dating = {
+                    "label_horizon": label_horizon(label_expression),
+                    "calendar": D.calendar(start_time=evaluation_start, freq="day"),
+                }
                 market_fields = profile.qlib_classification_fields + eligibility_fields(profile)
                 industry_frame = D.features(
                     instruments, market_fields, start_time=evaluation_start,
@@ -393,6 +428,7 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
                     min_positions=int(os.environ.get("LONG_SHORT_MIN_POSITIONS", "20")),
                     transaction_cost=float(os.environ.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
                     short_borrow_rate=float(os.environ.get("LONG_SHORT_BORROW_RATE", "0")),
+                    **pnl_dating,
                 )
                 if profile.mode == "crypto" and "funding_rate" in industry_frame:
                     from quantaalpha.data.binance_futures_adapter import funding_sensitivity
@@ -438,6 +474,7 @@ class QlibFactorRunner(CachedRunner[QlibFactorExperiment]):
                                 min_positions=int(os.environ.get("LONG_SHORT_MIN_POSITIONS", "20")),
                                 transaction_cost=float(os.environ.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
                                 short_borrow_rate=float(os.environ.get("LONG_SHORT_BORROW_RATE", "0")),
+                                **pnl_dating,
                             )
                             safe_name = str(factor_name).replace(".", "_").replace(" ", "_")
                             factor_portfolio_analytics[safe_name] = {

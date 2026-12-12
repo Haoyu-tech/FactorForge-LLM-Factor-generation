@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import { US_MARKET_OPTIONS, type MarketId } from '@/utils/markets';
 import { useLanguage } from '@/context/LanguageContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -7,6 +8,7 @@ import { FactorRadarChart } from '@/components/FactorRadarChart';
 import { Factor, FactorQuality } from '@/types';
 import { formatNumber, getQualityBadgeClass } from '@/utils';
 import { OPEN_LIBRARY_EVENT, type OpenLibraryDetail } from '@/utils/libraryNavigation';
+import { AdmissionBadge, ArchivePanel } from '@/components/AdmissionPanel';
 import { getFactors, deleteFactors, getFactorCorrelation, FactorCorrelationResponse } from '@/services/api';
 import { FactorDetail } from '@/components/FactorDetail';
 import { factorPageUrl, type MarketMode } from '@/utils/factorPage';
@@ -31,10 +33,12 @@ export const FactorLibraryPage: React.FC = () => {
     catch { return {}; }
   })();
   const [marketMode, setMarketMode] = useState<'us' | 'cn' | 'crypto'>(savedMarket.marketMode === 'crypto' ? 'crypto' : (savedMarket.marketMode === 'cn' ? 'cn' : 'us'));
-  const [market, setMarket] = useState<'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm'>(
+  const [market, setMarket] = useState<MarketId>(
     savedMarket.marketMode === 'crypto' ? 'binance_usdm' : savedMarket.marketMode === 'cn' && ['csi300', 'csi500', 'sme_composite'].includes(savedMarket.defaultMarket)
       ? savedMarket.defaultMarket
-      : 'sp500'
+      : savedMarket.marketMode !== 'cn' && US_MARKET_OPTIONS.some((option) => option.id === savedMarket.defaultMarket)
+        ? savedMarket.defaultMarket
+        : 'sp500'
   );
   const [factors, setFactors] = useState<Factor[]>([]);
   const [filteredFactors, setFilteredFactors] = useState<Factor[]>([]);
@@ -101,6 +105,7 @@ export const FactorLibraryPage: React.FC = () => {
             quality: (f.quality || 'low') as FactorQuality,
             qualityScore: f.qualityScore ?? 0,
             qualityAssessment: f.qualityAssessment,
+            admission: f.admission ?? null,
             // Prioritize specific metrics from backtest results to match detail view
             ic: (typeof bt['IC'] === 'number' ? bt['IC'] : (f.ic || bt['1day.excess_return_without_cost.information_coefficient'] || 0)),
             icir: (typeof bt['ICIR'] === 'number' ? bt['ICIR'] : (f.icir || bt['1day.excess_return_without_cost.information_coefficient_ir'] || 0)),
@@ -143,7 +148,7 @@ export const FactorLibraryPage: React.FC = () => {
     setSelectedLibrary('');
   };
 
-  const changeMarket = (next: 'csi300' | 'csi500' | 'sme_composite') => {
+  const changeMarket = (next: MarketId) => {
     setMarket(next);
     setSelectedLibrary('');
   };
@@ -306,10 +311,22 @@ export const FactorLibraryPage: React.FC = () => {
             <option value="cn">{language === 'zh' ? 'A股因子库' : 'China A-share factor libraries'}</option>
             <option value="crypto">{language === 'zh' ? 'Crypto 永续因子库' : 'Crypto perpetual factor libraries'}</option>
           </select>
+          {marketMode === 'us' && (
+            <select
+              value={market}
+              onChange={(event) => changeMarket(event.target.value as MarketId)}
+              className="rounded-lg border border-input bg-background px-3 py-2 text-sm font-medium"
+              aria-label={language === 'zh' ? '美股股票池' : 'US universe'}
+            >
+              {US_MARKET_OPTIONS.map((option) => (
+                <option key={option.id} value={option.id}>{language === 'zh' ? option.zh : option.en}</option>
+              ))}
+            </select>
+          )}
           {marketMode === 'cn' && (
             <select
               value={market}
-              onChange={(event) => changeMarket(event.target.value as 'csi300' | 'csi500' | 'sme_composite')}
+              onChange={(event) => changeMarket(event.target.value as MarketId)}
               className="rounded-lg border border-input bg-background px-3 py-2 text-sm font-medium"
               aria-label={language === 'zh' ? 'A股指数成分股' : 'A-share universe'}
             >
@@ -408,6 +425,9 @@ export const FactorLibraryPage: React.FC = () => {
           </CardContent>
         </Card>
       </div>
+
+      {/* Archive, cumulative trial count and current admission bar for this market and universe */}
+      <ArchivePanel marketMode={marketMode} market={market} refreshKey={factors.length} />
 
       {/* Filters */}
       <Card className="glass">
@@ -687,6 +707,7 @@ export const FactorLibraryPage: React.FC = () => {
                     <span className="text-xs font-medium text-primary">
                       综合分 {formatNumber(factor.qualityScore ?? 0, 1)}
                     </span>
+                    <AdmissionBadge admission={factor.admission} />
                     {factor.round > 0 && (
                       <span className="text-xs text-muted-foreground">
                         Round {factor.round}

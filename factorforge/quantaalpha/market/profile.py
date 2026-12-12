@@ -1,11 +1,15 @@
 """Runtime market profile shared by mining and post-mining evaluation."""
 from __future__ import annotations
 
+import logging
 import os
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -48,8 +52,10 @@ def get_market_profile(environment: dict[str, str] | None = None) -> MarketProfi
             classification_fields=("sw_l1", "sw_l2", "sw_l3"),
             primary_classification="sw_l1", robustness_classification="sw_l2",
         )
+    from quantaalpha.market.universes import US_MARKET_LABELS, us_market
+    market = us_market(market)
     return MarketProfile(
-        mode="us", region="us", instrument="sp500", name="S&P 500",
+        mode="us", region="us", instrument=market, name=US_MARKET_LABELS[market],
         classification_fields=("gsector", "ggroup", "gind", "gsubind"),
         primary_classification="gsector", robustness_classification="ggroup",
     )
@@ -58,6 +64,49 @@ def get_market_profile(environment: dict[str, str] | None = None) -> MarketProfi
 def qlib_region(profile: MarketProfile):
     from qlib.constant import REG_CN, REG_US
     return REG_CN if profile.region == "cn" else REG_US
+
+
+CLOSE_RETURN_LABEL = "Ref($close, -2) / Ref($close, -1) - 1"
+TOTAL_RETURN_LABEL = "Ref($ret_total, -2)"
+
+
+def _store_has_field(provider_uri, field: str, sample: int = 50) -> bool:
+    """True when instruments in the store at ``provider_uri`` carry ``field``."""
+    if not provider_uri:
+        return False
+    features = Path(os.path.expanduser(str(provider_uri))) / "features"
+    try:
+        for count, instrument in enumerate(features.iterdir()):
+            if (instrument / f"{field}.day.bin").exists():
+                return True
+            if count + 1 >= sample:
+                break
+    except OSError:
+        return False
+    return False
+
+
+def realized_return_expression(profile: MarketProfile, provider_uri=None) -> str:
+    """Label for a signal at t: the return from the close of t+1 to the close of t+2.
+
+    US stores built from CRSP carry ``ret_total``: the holding-period return
+    with dividends, and the delisting return on a name's last day. The
+    close-to-close price change misses both, so a name delisting at a loss
+    looked flat. The portfolio backtest already uses ``ret_total``.
+    """
+    if profile.mode == "us":
+        if _store_has_field(provider_uri, "ret_total"):
+            return TOTAL_RETURN_LABEL
+        if str(provider_uri) not in _WARNED_STORES:
+            _WARNED_STORES.add(str(provider_uri))
+            logger.warning(
+                "US store %s has no ret_total field; scoring on close-to-close returns, "
+                "which miss dividends and delisting returns", provider_uri,
+            )
+    return CLOSE_RETURN_LABEL
+
+
+_WARNED_STORES: set[str] = set()
 
 
 def load_held_returns(D, market: str, expression: str, start_time, end_time) -> pd.DataFrame:
@@ -109,11 +158,14 @@ def apply_market_eligibility(signal, frame, environment: dict[str, str] | None =
         return normalized[~normalized.index.duplicated(keep="last")].sort_index()
 
     result = canonicalize(result)
-    frame = canonicalize(frame)
-    if profile := get_market_profile(env):
-        if profile.mode == "crypto" and "listing_age_days" in frame:
-            minimum = float(env.get("CRYPTO_MIN_LISTING_DAYS", "90"))
-            result = result.where(frame["listing_age_days"].reindex(result.index) >= minimum)
+    profile = get_market_profile(env)
+    # Only the crypto and A-share rules read the frame; canonicalizing it
+    # (a full copy and sort of every universe row) is skipped for the rest.
+    if profile.mode in {"crypto", "cn"}:
+        frame = canonicalize(frame)
+    if profile.mode == "crypto" and "listing_age_days" in frame:
+        minimum = float(env.get("CRYPTO_MIN_LISTING_DAYS", "90"))
+        result = result.where(frame["listing_age_days"].reindex(result.index) >= minimum)
     # The A-share ST and new-stock rules must not also apply to crypto
     # contracts; crypto frames carry the same listing_age_days field.
     if profile.mode == "cn" and str(env.get("CN_EXCLUDE_ST", "true")).lower() in {"1", "true", "yes", "on"} and "is_st" in frame:
@@ -170,9 +222,13 @@ def describe_evaluation_protocol(environment: dict[str, str] | None = None) -> s
         "the long-only top group" if profile.mode == "cn"
         else "the dollar-neutral top-minus-bottom portfolio"
     )
+    if realized_return_expression(profile, env.get("QLIB_DATA_DIR")) == TOTAL_RETURN_LABEL:
+        measured = "total return (with dividends and any delisting return)"
+    else:
+        measured = "close-to-close return"
     return (
         f"Every candidate is scored on the {split} period only. "
-        "The factor value known at the close of day t is compared with the close-to-close return "
+        f"The factor value known at the close of day t is compared with the {measured} "
         "from day t+1 to day t+2: one trading day is skipped, so an effect that is gone by the "
         "next close earns nothing. "
         f"Before scoring, the factor is {grouping}. "

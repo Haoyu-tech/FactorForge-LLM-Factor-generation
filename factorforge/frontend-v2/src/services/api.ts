@@ -5,6 +5,7 @@
  * Uses fetch (no extra dependency) with the Vite proxy (/api -> localhost:8000).
  */
 
+import type { MarketId } from '@/utils/markets';
 import type {
   ApiResponse,
   Factor,
@@ -85,7 +86,7 @@ export interface MiningStartParams {
   evaluationFrequencies?: Array<'day' | 'week' | 'month'>;
   dataSource?: 'qlib' | 'wrds' | 'cn_duckdb' | 'binance_futures';
   marketMode?: 'us' | 'cn' | 'crypto';
-  market?: 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm';
+  market?: MarketId;
   excludeSt?: boolean;
   excludeNewStocks?: boolean;
   excludeChiNext?: boolean;
@@ -160,6 +161,7 @@ export async function checkResearchDirection(params: {
   direction: string;
   marketMode: 'us' | 'cn' | 'crypto';
   dataSource?: string;
+  market?: string;
 }) {
   return request<DirectionCheckResult>('/api/v1/research/check-direction', {
     method: 'POST',
@@ -178,10 +180,10 @@ export async function getWrdsStatus() {
   return request<any>('/api/v1/wrds/status');
 }
 
-export async function startWrdsBuild(startDate: string, endDate: string) {
+export async function startWrdsBuild(startDate: string, endDate: string, store: 'sp500' | 'crsp_all' = 'sp500') {
   return request<{ taskId: string; task: Task }>('/api/v1/wrds/build', {
     method: 'POST',
-    body: JSON.stringify({ startDate, endDate }),
+    body: JSON.stringify({ startDate, endDate, store }),
   });
 }
 
@@ -270,6 +272,93 @@ export async function getExperimentFeedback(experimentId: string) {
  */
 export type RunStatus = 'pending' | 'running' | 'completed' | 'cancelled' | 'failed' | 'interrupted' | 'unknown';
 
+/** A factor's admission-test record, as the backend stored it at mining time. */
+export interface AdmissionView {
+  /** tested | untested | code_failed | unusable_values */
+  status?: string;
+  reason?: string | null;
+  admitted?: boolean;
+  nearPass?: boolean;
+  /** Newey-West t of the mean monthly Rank IC on the training + validation sample. */
+  tStat?: number | null;
+  rankIcMean?: number | null;
+  icPositiveShare?: number | null;
+  months?: number | null;
+  sample?: [string, string] | null;
+  averageStocks?: number | null;
+  nwLags?: number | null;
+  /** The |t| it had to reach: max(tFloor, Bonferroni at alpha over trialCount). */
+  bar?: number | null;
+  /** N: candidates tried on the scope up to and including this one. */
+  trialCount?: number | null;
+  alpha?: number | null;
+  tFloor?: number | null;
+  /** Whether |tStat| reached the bar. */
+  clearsBar?: boolean;
+  /** Minimum slope t with JKP controls, in the direction of the Rank IC; null when the condition is off. */
+  jkpSlopeBar?: number | null;
+  clearsJkpSlope?: boolean;
+  /** Share of the JKP characteristics with a lower |t| under the same test. */
+  jkpPercentile?: number | null;
+  jkpClearingBar?: number | null;
+  jkpCount?: number | null;
+  slopeWithJkpT?: number | null;
+  deltaAdjR2?: number | null;
+  inArchive?: boolean;
+  universe?: string | null;
+}
+
+/** Candidates one run tried, from the trial ledger of its scope. */
+export interface RunTrials {
+  ledger: string;
+  scope: string;
+  tried: number;
+  tested: number;
+  admitted: number;
+  nearPass: number;
+  byOutcome: Record<string, number>;
+  firstTrial: number | null;
+  lastTrial: number | null;
+  /** Lowest and highest bar applied during the run (it rises with N). */
+  barRange: [number, number] | null;
+  cumulativeTrials: number;
+  nextBar: number;
+  alpha: number;
+  tFloor: number;
+}
+
+export interface ArchiveEntry {
+  name: string | null;
+  expression: string;
+  hypothesis: string | null;
+  description: string | null;
+  admission: AdmissionView | null;
+  clearsNextBar: boolean;
+  evolutionScore: number | null;
+  refined: number;
+  addedAt: string | null;
+  source: { experiment_id?: string | null; trajectory_id?: string | null; round?: number | null; phase?: string | null };
+}
+
+/** Archive and trial count of one admission sample on a market and universe. */
+export interface ArchiveScope {
+  scope: string;
+  sample: [string, string];
+  cumulativeTrials: number;
+  byOutcome: Record<string, number>;
+  tested: number;
+  admitted: number;
+  nextBar: number;
+  alpha: number;
+  tFloor: number;
+  entries: ArchiveEntry[];
+}
+
+export async function getFactorArchive(marketMode: string, market: string) {
+  const qs = new URLSearchParams({ marketMode, market });
+  return request<{ marketMode: string; market: string; scopes: ArchiveScope[] }>(`/api/v1/archive?${qs.toString()}`);
+}
+
 /** One run folder under log/, summarised by the backend from the files it left. */
 export interface RunSummary {
   experimentId: string;
@@ -309,6 +398,8 @@ export interface RunSummary {
     scopeLabel: string | null;
     splitWindows: Record<'train' | 'valid' | 'test', [string, string]> | null;
   } | null;
+  /** Null for runs made before the trial ledger existed. */
+  trials: RunTrials | null;
   hasResults: boolean;
   /** Set when this backend is tracking the run live. */
   taskId?: string;
@@ -326,6 +417,27 @@ export interface RunDetail extends RunSummary {
     decision: boolean | null;
     rankIc: number | null;
     evolutionScore: number | null;
+    /** Net annual return of the round's best factor (long–short; long leg in CN mode). */
+    annualizedReturn: number | null;
+    sharpe: number | null;
+    maxDrawdown: number | null;
+    /** Opening sentences of the LLM's hypothesis evaluation. */
+    verdict: string;
+    /**
+     * The parent result the LLM compared this round with (its best parent's best
+     * factor). Null for original rounds and for runs recorded before baselines.
+     */
+    baseline: {
+      trajectoryId: string | null;
+      phase: string | null;
+      roundIdx: number | null;
+      /** Set when the parent was seeded from an earlier run. */
+      seedFrom: string | null;
+      factorName: string | null;
+      evolutionScore: number | null;
+    } | null;
+    /** For mutation rounds: 'refine' or 'orthogonal'. */
+    mutationMode: string | null;
   }[];
   /** Top factors from the run's library, computed as the live dashboard does. */
   factorMetrics: RealtimeMetrics | null;
@@ -356,13 +468,13 @@ export interface FactorListParams {
   offset?: number;
   library?: string;
   marketMode?: 'us' | 'cn' | 'crypto';
-  market?: 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm';
+  market?: MarketId;
 }
 
 export interface FactorLibraryScope {
   filename: string;
   marketMode: 'us' | 'cn' | 'crypto';
-  market: 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm';
+  market: MarketId;
   label: string;
 }
 
@@ -413,7 +525,7 @@ export async function getFactorSplitEvaluation(
 export async function deleteFactors(
   factorIds: string[],
   library?: string,
-  scope?: { marketMode: 'us' | 'cn' | 'crypto'; market: 'sp500' | 'csi300' | 'csi500' | 'sme_composite' | 'binance_usdm' },
+  scope?: { marketMode: 'us' | 'cn' | 'crypto'; market: MarketId },
 ) {
   return request<{ deleted: string[]; deletedCount: number; remaining: number; library: string }>(
     '/api/v1/factors/delete',
@@ -566,6 +678,135 @@ export async function getLatestBacktest() {
 
 export async function cancelBacktest(taskId: string) {
   return request(`/api/v1/backtest/${taskId}`, { method: 'DELETE' });
+}
+
+// ========================== Benchmark comparison ==========================
+
+export interface SettingDifference {
+  setting: string;
+  benchmark: unknown;
+  run: unknown;
+}
+
+export interface BacktestRunSummary {
+  stem: string;
+  run_id: string | null;
+  created_at: string;
+  factor_source: string | null;
+  model_type: string | null;
+  market: string | null;
+  test_range: string | null;
+  correlation_threshold: number | null;
+  factor_count_last: number | null;
+  llm_factor_count: number | null;
+  llm_selected_last: number | null;
+  llm_quality_filter: string | null;
+  annualized_net_return: number | null;
+  sharpe_ratio: number | null;
+  max_drawdown: number | null;
+  rank_ic: number | null;
+  has_predictions: boolean;
+  has_coefficients: boolean;
+  pinned: boolean;
+  comparable?: boolean;
+  differences?: SettingDifference[];
+}
+
+export interface BacktestRunList {
+  benchmark: string | null;
+  benchmark_settings: Record<string, unknown> | null;
+  runs: BacktestRunSummary[];
+}
+
+export interface RunProfile {
+  annualized_gross_return: number | null;
+  annualized_net_return: number | null;
+  annualized_volatility: number | null;
+  sharpe_ratio: number | null;
+  max_drawdown: number | null;
+  annualized_turnover: number | null;
+  total_transaction_cost: number | null;
+  rank_ic: number | null;
+  rank_icir: number | null;
+  ic: number | null;
+  factor_count_last: number | null;
+  llm_factor_count_last: number | null;
+  lasso_alpha: number | null;
+}
+
+export interface MeanDifference {
+  mean: number | null;
+  t: number | null;
+  positive_share: number | null;
+}
+
+export interface PruningExchange {
+  kept: string;
+  removed: string;
+  correlation: number | null;
+}
+
+export interface RunAttribution {
+  available: boolean;
+  reason?: string;
+  refits?: number;
+  llm_factors_computed?: number | null;
+  llm_factors?: { factor: string; selection_rate: number; mean_coef: number; mean_abs_coef: number; last_coef: number }[];
+  llm_weight_share?: { date: string; value: number }[];
+  kelly_selection_change?: { factor: string; benchmark_rate: number; run_rate: number; change: number }[];
+  pruning: { kelly_replaced_by_llm: PruningExchange[]; llm_removed_for_kelly: PruningExchange[] };
+}
+
+export interface RunComparison {
+  stem: string;
+  run_id: string | null;
+  comparable: boolean;
+  differences: SettingDifference[];
+  reason?: string;
+  months?: number;
+  first_month?: string;
+  last_month?: string;
+  nw_lags?: number;
+  profile?: { benchmark: RunProfile; run: RunProfile };
+  spanning?: {
+    alpha_monthly: number | null; alpha_annual: number | null; alpha_t: number | null;
+    beta: number | null; beta_t: number | null; r2: number | null; appraisal_ratio: number | null;
+  };
+  return_difference?: MeanDifference & { mean_annual: number | null };
+  rank_ic_difference?: Partial<MeanDifference> & {
+    available: boolean; reason?: string; months?: number; benchmark_mean?: number | null; run_mean?: number | null;
+  };
+  sharpe_difference?: {
+    available: boolean; reason?: string; run_sharpe?: number | null; benchmark_sharpe?: number | null;
+    difference?: number | null; se?: number | null; z?: number | null; p_value?: number | null;
+  };
+  curves?: { date: string; benchmark: number; run: number; difference: number }[];
+  deciles?: { benchmark: (number | null)[]; run: (number | null)[] };
+  attribution?: RunAttribution;
+}
+
+export interface BacktestComparison {
+  benchmark: BacktestRunSummary;
+  settings: Record<string, unknown>;
+  formulas: Record<string, string>;
+  comparisons: RunComparison[];
+}
+
+export async function listBacktestRuns() {
+  return request<BacktestRunList>('/api/v1/backtest/runs');
+}
+
+export async function pinBacktestBenchmark(stem: string) {
+  return request<{ benchmark: { stem: string; run_id: string | null; pinned_at: string } }>(
+    '/api/v1/backtest/benchmark',
+    { method: 'PUT', body: JSON.stringify({ stem }) },
+  );
+}
+
+export async function compareBacktests(stems: string[], benchmark?: string) {
+  const params = new URLSearchParams({ runs: stems.join(',') });
+  if (benchmark) params.set('benchmark', benchmark);
+  return request<BacktestComparison>(`/api/v1/backtest/compare?${params.toString()}`);
 }
 
 // ========================== System Config API ==========================

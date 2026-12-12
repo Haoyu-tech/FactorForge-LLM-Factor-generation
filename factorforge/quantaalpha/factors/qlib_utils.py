@@ -1,4 +1,5 @@
 import io
+import os
 import re
 import shutil
 import sys
@@ -14,49 +15,63 @@ from quantaalpha.utils.env import QTDockerEnv
 from quantaalpha.log import logger
 
 
+def _data_folders_ready() -> bool:
+    """True once both factor source files have been published."""
+    return all(
+        (Path(folder) / "daily_pv.h5").is_file()
+        for folder in (FACTOR_COSTEER_SETTINGS.data_folder, FACTOR_COSTEER_SETTINGS.data_folder_debug)
+    )
+
+
 def generate_data_folder_from_qlib(use_local: bool = True):
+    """Build the factor source files once per market, even with parallel trajectories.
+
+    Parallel evolution tasks all start by asking for the data folder. Without
+    coordination every process ran its own full Qlib export into the shared
+    template directory, so N tasks did N identical exports that overwrote
+    each other, and a failed export could pick up a previous market's file.
+    Now one process builds under an exclusive lock in a private directory and
+    publishes with atomic renames; the others wait and then reuse the result.
+    """
+    import fcntl
+    import tempfile
+
     template_path = Path(__file__).parent / "data_template"
-    qtde = QTDockerEnv(is_local=use_local)
-    qtde.prepare()
-    
-    # Use current Python so subprocess finds installed packages (e.g. qlib)
-    python_exe = sys.executable
-    logger.info(f"Generating factor data in {'local' if use_local else 'Docker'}")
-    execute_log = qtde.run(
-        local_path=str(template_path),
-        entry=f'{python_exe} generate.py',
-    )
+    data_folder = Path(FACTOR_COSTEER_SETTINGS.data_folder)
+    debug_folder = Path(FACTOR_COSTEER_SETTINGS.data_folder_debug)
+    build_root = data_folder.parent
+    build_root.mkdir(parents=True, exist_ok=True)
 
-    # Check that file was generated
-    daily_pv_all = Path(__file__).parent / "data_template" / "daily_pv_all.h5"
-    daily_pv_debug = Path(__file__).parent / "data_template" / "daily_pv_debug.h5"
-    
-    assert daily_pv_all.exists(), "daily_pv_all.h5 is not generated."
-    assert daily_pv_debug.exists(), "daily_pv_debug.h5 is not generated."
+    with open(build_root / ".generate.lock", "w") as lock:
+        logger.info(f"Waiting for the factor data build lock in {build_root}")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            if _data_folders_ready():
+                logger.info("Factor data was built by another task; reusing it")
+                return
 
-    # Create data dir and copy files
-    logger.info("Copying generated data files to workspace")
-    Path(FACTOR_COSTEER_SETTINGS.data_folder).mkdir(parents=True, exist_ok=True)
-    shutil.copy(
-        daily_pv_all,
-        Path(FACTOR_COSTEER_SETTINGS.data_folder) / "daily_pv.h5",
-    )
-    shutil.copy(
-        Path(__file__).parent / "data_template" / "README.md",
-        Path(FACTOR_COSTEER_SETTINGS.data_folder) / "README.md",
-    )
+            qtde = QTDockerEnv(is_local=use_local)
+            qtde.prepare()
+            with tempfile.TemporaryDirectory(prefix=".generate_", dir=build_root) as work:
+                # Use current Python so the subprocess finds installed packages (e.g. qlib).
+                logger.info(f"Generating factor data in {'local' if use_local else 'Docker'} at {work}")
+                qtde.run(local_path=work, entry=f"{sys.executable} {template_path / 'generate.py'}")
 
-    Path(FACTOR_COSTEER_SETTINGS.data_folder_debug).mkdir(parents=True, exist_ok=True)
-    shutil.copy(
-        daily_pv_debug,
-        Path(FACTOR_COSTEER_SETTINGS.data_folder_debug) / "daily_pv.h5",
-    )
-    shutil.copy(
-        Path(__file__).parent / "data_template" / "README.md",
-        Path(FACTOR_COSTEER_SETTINGS.data_folder_debug) / "README.md",
-    )
-    
-    logger.info("Data preparation done")
+                # The build directory starts empty, so a file here was written by this run.
+                daily_pv_all = Path(work) / "daily_pv_all.h5"
+                daily_pv_debug = Path(work) / "daily_pv_debug.h5"
+                if not daily_pv_all.is_file() or not daily_pv_debug.is_file():
+                    raise RuntimeError(f"generate.py did not produce daily_pv_all.h5 and daily_pv_debug.h5 in {work}")
+
+                for source, folder in ((daily_pv_all, data_folder), (daily_pv_debug, debug_folder)):
+                    folder.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(template_path / "README.md", folder / "README.md")
+                    staged = folder / ".daily_pv.h5.partial"
+                    shutil.move(str(source), staged)
+                    os.replace(staged, folder / "daily_pv.h5")  # atomic publish
+            logger.info("Data preparation done")
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
     
 
 
@@ -155,10 +170,7 @@ def get_data_folder_intro(
             The description of the data folder.
     """
 
-    if (
-        not Path(FACTOR_COSTEER_SETTINGS.data_folder).exists()
-        or not Path(FACTOR_COSTEER_SETTINGS.data_folder_debug).exists()
-    ):
+    if not _data_folders_ready():
         # FIXME: (xiao) I think this is writing in a hard-coded way.
         # get data folder intro does not imply that we are generating the data folder.
         generate_data_folder_from_qlib(use_local=use_local)

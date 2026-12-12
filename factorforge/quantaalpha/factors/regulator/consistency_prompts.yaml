@@ -101,7 +101,7 @@ expression_correction_system: |-
   - SMA(A, n, m), WMA(A, n), EMA(A, n), DECAYLINEAR(A, d)
   
   ### Mathematical Operations
-  - LOG(A), SQRT(A), POW(A, n), SIGN(A), EXP(A), ABS(A), INV(A), FLOOR(A)
+  - LOG(A), LOG1P(A), SQRT(A), POW(A, n), SIGN(A), EXP(A), ABS(A), INV(A), FLOOR(A)
   
   ### Conditional Functions
   - COUNT(C, n), SUMIF(A, n, C), FILTER(A, C)

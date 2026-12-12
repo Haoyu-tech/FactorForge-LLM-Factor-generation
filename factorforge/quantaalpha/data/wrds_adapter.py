@@ -51,6 +51,8 @@ def inspect_wrds(wrds_root: str | Path) -> dict:
         "fundamentals_quarterly": FUNDQ_REL,
         "permno_gvkey_link": LINK_REL,
         "kelly_153_zip": Path("Kelly_factor_153.parquet.zip"),
+        # Optional: only the all-market CRSP universes need it.
+        "crsp_daily_stock_file": Path("CRSP/Stock - Version 2/Daily Stock File.zip"),
     }
     files = {
         name: {
@@ -81,7 +83,11 @@ def inspect_wrds(wrds_root: str | Path) -> dict:
         }
     return {
         "root": str(root),
-        "ready": all(item["exists"] for name, item in files.items() if name != "kelly_153_zip"),
+        "ready": all(
+            item["exists"] for name, item in files.items()
+            if name not in {"kelly_153_zip", "crsp_daily_stock_file"}
+        ),
+        "crsp_all_ready": files["crsp_daily_stock_file"]["exists"],
         "files": files,
         "factor_ranges": factor_ranges,
         "kelly": kelly,
@@ -247,6 +253,25 @@ def build_sp500_qlib(
                     if pd.notna(row.MbrStartDt) and pd.notna(row.MbrEndDt)
                 )
     permnos = {int(symbol[1:]) for symbol, _, _ in membership if symbol.startswith("P")}
+    lines = [f"{symbol}\t{start}\t{end}" for symbol, start, end in sorted(membership)]
+    return _finish_store(
+        root, staging, binary_staging, output, project_root, permnos, start_date, end_date,
+        ibes_root, {"sp500": lines},
+        {"source": str(source), "membership_intervals": len(lines)},
+    )
+
+
+def _finish_store(
+    root: Path, staging: Path, binary_staging: Path, output: Path, project_root: str | Path,
+    permnos: set[int], start_date: str, end_date: str, ibes_root: str | Path | None,
+    instrument_files: dict[str, list[str]], metadata: dict,
+) -> dict:
+    """Attach fundamentals and IBES to the staged ``p<PERMNO>.csv`` files, add the
+    S&P 500 benchmark, dump everything to Qlib binaries and swap the store in.
+
+    Each staged file needs ``date, symbol, open, high, low, close, volume, factor,
+    change, ret_total, delist_return, raw_close``.
+    """
     fundamentals = _load_point_in_time_fundamentals(root, permnos, start_date, end_date)
     fundamental_fields = list(EXPORTED_FUNDAMENTAL_FIELDS)
     from .ibes_adapter import IBES_FIELDS, attach_ibes, inspect_ibes, load_ibes
@@ -282,13 +307,16 @@ def build_sp500_qlib(
                 daily[field] = np.nan
         daily.to_csv(path, index=False)
 
-    index_source = root / SP500_INDEX_REL
-    with zipfile.ZipFile(index_source) as archive:
-        member = next(info for info in archive.infolist() if not info.is_dir())
-        with archive.open(member) as stream:
-            index_frame = pd.read_csv(
-                stream, usecols=["DlyCalDt", "DlyTotRet", "DlyTotInd"], low_memory=False
-            )
+    from .deltas import source_parts
+    index_parts = []
+    for index_source in source_parts(root / SP500_INDEX_REL):
+        with zipfile.ZipFile(index_source) as archive:
+            member = next(info for info in archive.infolist() if not info.is_dir())
+            with archive.open(member) as stream:
+                index_parts.append(pd.read_csv(
+                    stream, usecols=["DlyCalDt", "DlyTotRet", "DlyTotInd"], low_memory=False
+                ))
+    index_frame = pd.concat(index_parts, ignore_index=True)
     index_frame["date"] = pd.to_datetime(index_frame["DlyCalDt"], errors="coerce")
     index_frame = index_frame[
         (index_frame["date"] >= start_date) & (index_frame["date"] <= end_date)
@@ -304,6 +332,10 @@ def build_sp500_qlib(
     for field in fundamental_fields:
         benchmark_frame[field] = np.nan
     benchmark_frame.to_csv(staging / "^gspc.csv", index=False)
+    # dump_bin reads every *.csv; macOS AppleDouble files ("._p1.csv", written on
+    # exFAT/network drives) would otherwise become bogus instruments.
+    for apple_double in staging.glob("._*"):
+        apple_double.unlink()
     dump_script = Path(project_root) / "tools" / "qlib-source" / "scripts" / "dump_bin.py"
     subprocess.run([
         sys.executable, str(dump_script), "dump_all", "--data_path", str(staging),
@@ -314,12 +346,11 @@ def build_sp500_qlib(
     ], check=True)
     instruments = binary_staging / "instruments"
     instruments.mkdir(parents=True, exist_ok=True)
-    lines = [f"{symbol}\t{start}\t{end}" for symbol, start, end in sorted(membership)]
-    (instruments / "sp500.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for name, lines in instrument_files.items():
+        (instruments / f"{name}.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     metadata = {
-        "source": str(source), "built_at_utc": pd.Timestamp.utcnow().isoformat(),
-        "start_date": start_date, "end_date": end_date,
-        "membership_intervals": len(lines), "identity": "PERMNO",
+        **metadata, "built_at_utc": pd.Timestamp.utcnow().isoformat(),
+        "start_date": start_date, "end_date": end_date, "identity": "PERMNO",
         "fundamental_instruments": len(fundamentals),
         "fundamental_timing": "rdq; datadate+90d fallback; backward as-of only",
         "fundamental_fields": fundamental_fields,

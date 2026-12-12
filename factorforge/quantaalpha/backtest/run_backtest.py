@@ -59,6 +59,8 @@ Examples:
     parser.add_argument('--dry-run', action='store_true', help='Load factors only, no backtest')
     parser.add_argument('--skip-uncached', action='store_true',
                         help='Skip uncached factors; use only cached factors for backtest')
+    parser.add_argument('--run-id', default=None,
+                        help='Recorded in the metrics file so the caller loads this run\'s result')
     parser.add_argument('--portfolio-mode', choices=['long', 'short', 'long_short'],
                         default='long', help='Portfolio leg highlighted in summary')
     parser.add_argument('--quality-filter', choices=['all', 'high', 'medium', 'low'],
@@ -133,8 +135,9 @@ Examples:
                 portfolio_optimization=args.portfolio_optimization,
                 correlation_pruning=args.correlation_pruning,
                 correlation_threshold=args.correlation_threshold,
+                run_id=args.run_id,
             )
-            
+
     except KeyboardInterrupt:
         print("\nUser interrupted")
         sys.exit(130)

@@ -43,7 +43,8 @@ class FactorEvaluatorForCoder(CoSTEEREvaluator):
             factor_zoo_path=factor_zoo_path,
             duplication_threshold=duplication_threshold,
             symbol_length_threshold=symbol_length_threshold,
-            base_features_threshold=base_features_threshold
+            base_features_threshold=base_features_threshold,
+            duplication_share_threshold=FACTOR_COSTEER_SETTINGS.duplication_share_threshold,
         )
     
     def extract_expr(self, code_str: str) -> str:
@@ -82,24 +83,13 @@ class FactorEvaluatorForCoder(CoSTEEREvaluator):
             if not is_acceptable:
                 feedback_parts = []
                 
-                # Novelty (only when factor zoo exists)
-                dup_size = eval_dict.get('duplicated_subtree_size', 0)
-                dup_threshold = self.factor_regulator.duplication_threshold
-                has_factor_zoo = self.factor_regulator.factor_zoo_path is not None and len(self.factor_regulator.alphazoo) > 0
-                
-                if has_factor_zoo and dup_size > dup_threshold:
-                    matched_alpha = eval_dict.get('matched_alpha', 'Unknown')
-                    duplicated_subtree = eval_dict.get('duplicated_subtree', '')
-                    feedback_parts.append(
-                        f"Novelty Check Failed: Duplicated subtree size ({dup_size}) exceeds threshold ({dup_threshold}). "
-                        f"Matched with: {matched_alpha}. Duplicated subtree: {duplicated_subtree}"
-                    )
-                elif not has_factor_zoo:
-                    feedback_parts.append(
-                        f"Note: Novelty check skipped (no factor zoo provided). "
-                        f"Duplicated subtree size: {dup_size}"
-                    )
-                
+                # Novelty against the factor zoo (see FactorRegulator.duplicate_reason)
+                dup_reason = self.factor_regulator.duplicate_reason(eval_dict)
+                if dup_reason:
+                    feedback_parts.append(f"Novelty Check Failed: {dup_reason}")
+                elif len(self.factor_regulator.alphazoo) == 0:
+                    feedback_parts.append("Note: Novelty check skipped (empty factor zoo).")
+
                 # Free args ratio
                 num_free_args = eval_dict.get('num_free_args', 0)
                 num_all_nodes = eval_dict.get('num_all_nodes', 0)
@@ -145,7 +135,7 @@ class FactorEvaluatorForCoder(CoSTEEREvaluator):
                 
                 # Only return False when there are real failures
                 has_failures = (
-                    (has_factor_zoo and dup_size > dup_threshold) or
+                    bool(dup_reason) or
                     (num_all_nodes > 0 and num_free_args / num_all_nodes >= 0.5) or
                     (num_all_nodes > 0 and num_unique_vars / num_all_nodes >= 0.5) or
                     (symbol_length > symbol_length_threshold) or
