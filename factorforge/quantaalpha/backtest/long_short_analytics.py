@@ -17,10 +17,29 @@ def default_periods_per_year(environment=None) -> float:
     env = os.environ if environment is None else environment
     return 365.25 if str(env.get("MARKET_MODE", "us")).strip().lower() == "crypto" else 252.0
 
+def _is_normalized(index):
+    """Whether ``_series`` would rebuild ``index`` into the same values: a sorted,
+    unique (datetime, instrument) index of datetime64[ns] dates and str names."""
+    if not isinstance(index, pd.MultiIndex) or list(index.names) != ["datetime", "instrument"]:
+        return False
+    dates, names = index.levels
+    if dates.dtype != "datetime64[ns]" or names.dtype != object:
+        return False
+    if any(type(value) is not str for value in names):
+        return False
+    if any(len(codes) and codes.min() < 0 for codes in index.codes):
+        return False  # a missing date or name
+    return index.is_monotonic_increasing and index.is_unique
+
+
 def _series(data, name):
     s = data if isinstance(data, pd.Series) else data.iloc[:, 0]
     if not isinstance(s.index, pd.MultiIndex) or s.index.nlevels < 2:
         raise ValueError(f"{name} must use a datetime/instrument MultiIndex")
+    if _is_normalized(s.index):
+        # Rebuilding would give the same index and order; the values are copied
+        # as before, so callers still get a series of their own.
+        return s.copy()
     names = list(s.index.names)
     di = names.index("datetime") if "datetime" in names else 0
     ii = names.index("instrument") if "instrument" in names else 1
@@ -379,6 +398,13 @@ def calculate_industry_aware_analytics(
     robustness_level = robustness_level or (
         "ggroup" if "ggroup" in levels else (levels[1] if len(levels) > 1 else primary_level)
     )
+    # Every step below normalizes its inputs; doing it once here lets each of
+    # them take the already-normalized path instead of rebuilding the same
+    # index again (returns are used five times, classifications three).
+    signal = _series(signal, "signal")
+    realized = _series(realized, "return")
+    if classifications is not None:
+        classifications = _normalize_classifications(classifications, levels)
     primary_signal = industry_rank_signal(signal, classifications, primary_level, levels)
     if primary_signal.empty:
         # Missing classifications must not discard an otherwise valid factor.

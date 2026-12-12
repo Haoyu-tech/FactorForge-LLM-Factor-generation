@@ -196,6 +196,17 @@ def cleanup_mining_artifacts(
             if not dry_run and not any(folder.iterdir()):
                 folder.rmdir()
 
+    # Split-evaluation inputs live in one folder per store build too. A folder
+    # no newest library is read from (an earlier build) is never read again.
+    split_inputs = project / "data" / "results" / "split_inputs"
+    if split_inputs.exists():
+        current = {item.split("/", 1)[0] for item in referenced}
+        for folder in split_inputs.iterdir():
+            if (folder.is_dir() and folder.name not in current
+                    and scope_market(folder.name) not in unreadable
+                    and _old_enough(folder, orphan_factor_cache_hours, now)):
+                remove(folder, "orphan_split_inputs", split_inputs)
+
     total = sum(item["bytes"] for item in removed)
     return {
         "dry_run": dry_run,
