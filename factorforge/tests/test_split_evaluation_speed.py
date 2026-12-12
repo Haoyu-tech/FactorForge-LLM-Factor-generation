@@ -164,7 +164,8 @@ def _same(a, b, path="$"):
 def test_normalizing_once_gives_the_rebuilding_results(monkeypatch, seed):
     signal, realized, classifications, calendar = _analytics_inputs(seed)
     kwargs = dict(frequencies=("day", "week", "month"), classification_levels=("gsector", "ggroup"),
-                  primary_level="gsector", robustness_level="ggroup", min_positions=3)
+                  primary_level="gsector", robustness_level="ggroup", min_positions=3,
+                  label_horizon=2, calendar=calendar)
     fast = lsa.calculate_industry_aware_analytics(signal, realized, classifications, **kwargs)
     # The rebuilding path for every input, as before normalization was shared.
     monkeypatch.setattr(lsa, "_is_normalized", lambda index: False)

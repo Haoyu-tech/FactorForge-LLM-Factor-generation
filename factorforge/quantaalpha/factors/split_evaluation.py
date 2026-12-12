@@ -18,7 +18,11 @@ import numpy as np
 import pandas as pd
 
 from quantaalpha.backtest.asset_pricing import flatten_asset_pricing, regress_asset_pricing
-from quantaalpha.backtest.long_short_analytics import calculate_industry_aware_analytics
+from quantaalpha.backtest.long_short_analytics import (
+    calculate_industry_aware_analytics,
+    compact_cost_sensitivity,
+    label_horizon,
+)
 from quantaalpha.factors import held_out_results
 from quantaalpha.factors.signal_cache import (
     formula_revision,
@@ -45,7 +49,9 @@ SPLIT_ENV = {
 # Bump when the evaluation method itself changes (label, analytics, eligibility
 # rules) so every saved split result is recomputed once.
 # 2: a split is scored only on returns realized inside it; US uses ret_total.
-SPLIT_EVALUATION_VERSION = "2"
+# 3: P&L is dated on the session its return is earned (t+2), not the signal
+#    date, so Fama-French regressions and curves line up with the factors.
+SPLIT_EVALUATION_VERSION = "3"
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
@@ -108,6 +114,21 @@ def split_settings_key(env: dict[str, str], project_root: str | Path | None = No
     """Hash of ``split_settings``; a saved split result is reused only under the same key."""
     canonical = json.dumps(split_settings(env, project_root), sort_keys=True)
     return hashlib.md5(canonical.encode()).hexdigest()
+
+
+def split_result_is_current(
+    result: Any, *, expression: str, start: Any, end: Any, settings_key: str | None,
+) -> bool:
+    """A saved split result is reused only for the same formula, window and settings."""
+    return (
+        isinstance(result, dict)
+        and result.get("settingsKey") == settings_key
+        and result.get("formulaRevision", "") == formula_revision(expression)
+        and str(result.get("startDate")) == str(start)
+        and str(result.get("endDate")) == str(end)
+        # Results saved before cost sensitivity existed are computed once more.
+        and "costSensitivity" in result
+    )
 
 
 def _normalize_signal(value: Any) -> pd.Series:
@@ -478,12 +499,9 @@ def evaluate_factor_split(
     revision = formula_revision(factor.get("factor_expression", ""))
     settings = split_settings(env, project_root)
     settings_key = split_settings_key(env, project_root)
-    cache_is_current = (
-        isinstance(cached, dict)
-        and cached.get("settingsKey") == settings_key
-        and cached.get("formulaRevision", "") == revision
-        and str(cached.get("startDate")) == str(start)
-        and str(cached.get("endDate")) == str(end)
+    cache_is_current = split_result_is_current(
+        cached, expression=factor.get("factor_expression", ""), start=start, end=end,
+        settings_key=settings_key,
     )
     library_metadata = payload.setdefault("metadata", {})
     benchmark_records = library_metadata.setdefault("benchmark_curves", {})
@@ -570,6 +588,10 @@ def evaluate_factor_split(
         min_positions=int(env.get("LONG_SHORT_MIN_POSITIONS", "20")),
         transaction_cost=float(env.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
         short_borrow_rate=float(env.get("LONG_SHORT_BORROW_RATE", "0")),
+        # P&L is dated on the session its return is earned, as the
+        # Fama-French factors are.
+        label_horizon=label_horizon(label_expression),
+        calendar=calendar,
     )
     if profile.mode == "crypto" and "funding_rate" in frame:
         from quantaalpha.data.binance_futures_adapter import funding_sensitivity
@@ -611,6 +633,9 @@ def evaluate_factor_split(
         "settingsKey": settings_key,
         "settings": settings,
         "decileCurves": _compact_curves(analytics),
+        "costSensitivity": compact_cost_sensitivity(
+            analytics, base_cost=float(env.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
+        ),
         "computedAt": pd.Timestamp.now(tz="UTC").isoformat(),
         "selectionUse": split == "valid",
         "heldOut": split == "test",

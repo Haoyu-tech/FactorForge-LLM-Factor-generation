@@ -1,10 +1,16 @@
 """Long/short portfolio analytics shared by mining and backtests."""
 from __future__ import annotations
+import re
 from typing import Any
 import numpy as np
 import pandas as pd
 
 VALID_FREQUENCIES = ("day", "week", "month")
+
+# One-way costs, in basis points per dollar traded, at which every portfolio
+# leg's net return is recomputed (see :func:`cost_sensitivity`).
+COST_SENSITIVITY_BPS = (3, 5, 10, 20, 30, 50, 75, 100)
+COST_SENSITIVITY_LEGS = ("long", "short", "long_short")
 
 
 def default_periods_per_year(environment=None) -> float:
@@ -16,6 +22,38 @@ def default_periods_per_year(environment=None) -> float:
     import os
     env = os.environ if environment is None else environment
     return 365.25 if str(env.get("MARKET_MODE", "us")).strip().lower() == "crypto" else 252.0
+
+def label_horizon(label_expression) -> int:
+    """Sessions from the signal date to the session whose return the label pays.
+
+    ``Ref($ret_total, -2)`` and ``Ref($close, -2) / Ref($close, -1) - 1`` at t
+    pay the return from the close of t+1 to the close of t+2, which CRSP and
+    the Fama-French files date t+2: horizon 2. A label with no ``Ref`` gives 0.
+    """
+    offsets = [int(value) for value in re.findall(r"Ref\(\s*\$\w+\s*,\s*-(\d+)\s*\)", str(label_expression or ""))]
+    return max(offsets) if offsets else 0
+
+
+def _earned_sessions(dates, calendar, horizon):
+    """The session on which the label booked at each signal date is earned."""
+    if not horizon:
+        return dates
+    if calendar is None:
+        raise ValueError(f"A label horizon of {horizon} sessions needs the trading calendar to date P&L")
+    sessions = pd.DatetimeIndex(pd.to_datetime(list(calendar))).unique().sort_values()
+    positions = sessions.get_indexer(dates)
+    if (positions < 0).any():
+        missing = dates[positions < 0][0].strftime("%Y-%m-%d")
+        raise ValueError(f"Signal date {missing} is not a session of the trading calendar")
+    positions = positions + int(horizon)
+    if (positions >= len(sessions)).any():
+        late = dates[positions >= len(sessions)][0].strftime("%Y-%m-%d")
+        raise ValueError(
+            f"The trading calendar ends before the return booked at {late} is earned, "
+            f"{horizon} sessions later"
+        )
+    return sessions[positions]
+
 
 def _is_normalized(index):
     """Whether ``_series`` would rebuild ``index`` into the same values: a sorted,
@@ -127,6 +165,113 @@ def _summary(rows, rebalances, periods_per_year=252.0):
         ],
     }
 
+def _wealth_path(gross, turnover, borrow, cost):
+    """Cumulative wealth when every unit of turnover is charged ``cost``; clipped as in ``_summary``."""
+    net = np.clip(gross - turnover * cost - borrow, -.999999, None)
+    return net, np.cumprod(1.0 + net)
+
+
+def cost_sensitivity(rows, periods_per_year=252.0, levels_bps=COST_SENSITIVITY_BPS):
+    """Net performance of one portfolio at each one-way cost level in ``levels_bps``.
+
+    Turnover is measured from weights that drift with gross returns, so it does
+    not depend on the cost charged. The net return at cost c is therefore
+    ``gross - turnover * c - borrow`` on every day, the same formula the
+    backtest applies at its configured cost; nothing is re-simulated.
+
+    ``break_even_bps`` is the cost at which the compounded net return over the
+    whole sample is zero (None when the portfolio loses money before costs or
+    never trades). ``annual_drag_per_10bps`` is the yearly return 10 bp of cost
+    removes: annualized turnover x 0.001.
+    """
+    if not rows:
+        return {}
+    frame = pd.DataFrame(rows).set_index("date").sort_index()
+    gross = frame.gross_return.to_numpy(dtype=float)
+    turnover = frame.turnover.to_numpy(dtype=float)
+    borrow = frame.borrow_cost.to_numpy(dtype=float)
+    dates = [d.strftime("%Y-%m-%d") for d in frame.index]
+    periods, ppy = len(frame), float(periods_per_year)
+    levels = []
+    for bps in levels_bps:
+        net, wealth = _wealth_path(gross, turnover, borrow, bps / 1e4)
+        std = float(np.std(net, ddof=1)) if periods > 1 else 0.0
+        drawdown = wealth / np.maximum(np.maximum.accumulate(wealth), 1.0) - 1
+        levels.append({
+            "bps": bps,
+            "annualized_net_return": float(wealth[-1] ** (ppy / periods) - 1.0),
+            "total_net_return": float(wealth[-1] - 1.0),
+            "sharpe_ratio": float(net.mean() / std * np.sqrt(ppy)) if std > 0 else 0.0,
+            "max_drawdown": float(drawdown.min()),
+            "curve": [{"date": d, "value": float(v - 1)} for d, v in zip(dates, wealth)],
+        })
+
+    def final_wealth(bps):
+        return float(_wealth_path(gross, turnover, borrow, bps / 1e4)[1][-1])
+
+    break_even = None
+    if turnover.sum() > 0 and final_wealth(0.0) > 1.0:
+        low, high = 0.0, 1e4
+        if final_wealth(high) < 1.0:
+            for _ in range(80):
+                middle = (low + high) / 2
+                low, high = (middle, high) if final_wealth(middle) > 1.0 else (low, middle)
+            break_even = (low + high) / 2
+    return {
+        "levels": levels,
+        "break_even_bps": break_even,
+        "annual_drag_per_10bps": float(turnover.mean() * ppy * 1e-3),
+    }
+
+
+def compact_cost_sensitivity(analytics, max_points=300, base_cost=None, legs=COST_SENSITIVITY_LEGS):
+    """The cost-sensitivity results of every frequency and leg, compact enough to store.
+
+    Curves share one sampled date list per leg; the last date is always kept.
+    """
+    frequencies = {}
+    for frequency, payload in (analytics or {}).items():
+        blocks = {}
+        for leg in legs:
+            summary = (payload.get("portfolio_analytics") or {}).get(leg) or {}
+            sensitivity = summary.get("cost_sensitivity") or {}
+            levels = sensitivity.get("levels") or []
+            if not levels or not levels[0].get("curve"):
+                continue
+            curve_dates = [point["date"] for point in levels[0]["curve"]]
+            step = max(1, int(np.ceil(len(curve_dates) / max_points)))
+            keep = list(range(0, len(curve_dates), step))
+            if keep[-1] != len(curve_dates) - 1:
+                keep.append(len(curve_dates) - 1)
+            blocks[leg] = {
+                "breakEvenBps": sensitivity.get("break_even_bps"),
+                "annualDragPer10Bps": sensitivity.get("annual_drag_per_10bps"),
+                "averageTurnoverPerRebalance": summary.get("average_turnover_per_rebalance"),
+                "annualizedTurnover": summary.get("annualized_turnover"),
+                "levels": [{
+                    "bps": level["bps"],
+                    "annualizedNetReturn": round(level["annualized_net_return"], 8),
+                    "totalNetReturn": round(level["total_net_return"], 8),
+                    "sharpeRatio": round(level["sharpe_ratio"], 8),
+                    "maxDrawdown": round(level["max_drawdown"], 8),
+                } for level in levels],
+                "dates": [curve_dates[i] for i in keep],
+                "curves": {
+                    str(level["bps"]): [round(level["curve"][i]["value"], 6) for i in keep]
+                    for level in levels
+                },
+            }
+        if blocks:
+            frequencies[frequency] = blocks
+    if not frequencies:
+        return {}
+    return {
+        "levelsBps": list(COST_SENSITIVITY_BPS),
+        "baseBps": round(float(base_cost) * 1e4, 4) if base_cost is not None else None,
+        "frequencies": frequencies,
+    }
+
+
 def held_returns(weights, day_returns, missing_return=0.0):
     """Returns earned by held names, and the gross weight whose return is missing.
 
@@ -155,11 +300,17 @@ def drift_weights(weights, returns, portfolio_return):
 
 def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), *,
         quantile=.1, min_positions=20, transaction_cost=.0005, short_borrow_rate=0.0,
-        periods_per_year=None, missing_return=0.0):
+        periods_per_year=None, missing_return=0.0, label_horizon=0, calendar=None):
     """Daily P&L for daily/weekly/monthly rebalancing; long-short is 50/50.
 
     ``realized`` at date t is the return earned by a position formed from the
-    signal at t. Portfolios are formed from every name with a finite signal;
+    signal at t. That return is earned ``label_horizon`` sessions of
+    ``calendar`` after t (2 for the daily labels, see :func:`label_horizon`),
+    and each P&L row is dated on that session, as CRSP and the Fama-French
+    files date returns; factor regressions join on these dates. With the
+    default horizon of 0, rows keep the signal date.
+
+    Portfolios are formed from every name with a finite signal;
     whether its realized return later turns out to be missing is unknown at
     formation and is never used to choose names. Held names keep earning
     their realized return when their signal drops out (``realized`` may
@@ -204,6 +355,8 @@ def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), 
     has_score = np.zeros(len(dates), dtype=bool)
     has_score[np.unique(row[keep])] = True
     signal_dates = dates[has_score]
+    # Rebalancing runs on signal dates; P&L is booked when the return is earned.
+    pnl_dates = _earned_sessions(dates, calendar, label_horizon)
 
     names = ["long", "short", "long_short", *[f"group_{i}" for i in range(1, 11)]]
     ppy = float(periods_per_year) if periods_per_year else default_periods_per_year()
@@ -248,7 +401,7 @@ def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), 
                 cost = turnover * transaction_cost
                 exposure = float(np.abs(weight).sum())
                 borrow = short_borrow_rate / ppy * float(np.abs(weight[weight < 0]).sum())
-                records[name].append({"date": date, "gross_return": gross,
+                records[name].append({"date": pnl_dates[t], "gross_return": gross,
                     "net_return": gross - cost - borrow, "turnover": turnover,
                     "transaction_cost": cost, "borrow_cost": borrow,
                     "positions": len(cols), "is_rebalance": rebalanced,
@@ -256,6 +409,8 @@ def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), 
                 nav = 1.0 + gross
                 current[name] = (cols, weight * (1.0 + r) / nav) if np.isfinite(nav) and nav > 1e-9 else empty
         portfolios = {n: _summary(records[n], count, ppy) for n in ("long", "short", "long_short") if records[n]}
+        for n, summary in portfolios.items():
+            summary["cost_sensitivity"] = cost_sensitivity(records[n], ppy)
         deciles = {n: _summary(records[n], count, ppy) for n in (f"group_{i}" for i in range(1, 11)) if records[n]}
         dr = pd.Series({int(n.split("_")[1]): v["annualized_net_return"] for n, v in deciles.items()})
         output[frequency] = {"portfolio_analytics": portfolios, "decile_analytics": deciles,

@@ -246,6 +246,8 @@ class FactorLibraryManager:
                     "schema_version": "2.1",
                 },
                 "decile_curves": self._factor_decile_curves(experiment, factor_name),
+                # Net performance of each leg at 3-100 bp one-way costs.
+                "cost_sensitivity": self._factor_cost_sensitivity(experiment, factor_name),
                 "llm_explanation": self._factor_llm_explanation(feedback_dict, factor_name),
                 "feedback": feedback_dict,
             }
@@ -470,6 +472,18 @@ class FactorLibraryManager:
             if frequency_curves:
                 output[frequency] = frequency_curves
         return output
+
+    @staticmethod
+    def _factor_cost_sensitivity(experiment, factor_name: str) -> dict:
+        """Compact cost-sensitivity curves and statistics of one factor's portfolio legs."""
+        from quantaalpha.backtest.long_short_analytics import compact_cost_sensitivity
+
+        safe_name = str(factor_name).replace(".", "_").replace(" ", "_")
+        all_factor_analytics = getattr(experiment, "factor_portfolio_analytics", {}) or {}
+        return compact_cost_sensitivity(
+            all_factor_analytics.get(safe_name, {}),
+            base_cost=float(os.environ.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
+        )
 
     @staticmethod
     def _factor_backtest_results(results: dict, factor_name: str) -> dict:

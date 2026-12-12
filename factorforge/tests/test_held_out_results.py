@@ -33,8 +33,9 @@ def _library(root, factors):
 
 
 def _result(split, start, end, key="K"):
+    # A current saved result carries cost-sensitivity curves; one without them is recomputed.
     return {"split": split, "startDate": start, "endDate": end, "metrics": {"x": 1.0},
-            "formulaRevision": formula_revision(EXPRESSION), "settingsKey": key}
+            "formulaRevision": formula_revision(EXPRESSION), "settingsKey": key, "costSensitivity": {}}
 
 
 def test_a_test_result_is_stored_outside_the_library(tmp_path):

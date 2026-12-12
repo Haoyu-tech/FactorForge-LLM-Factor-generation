@@ -109,7 +109,8 @@ def _assert_same(new, old):
             assert a[group].keys() == b[group].keys(), (freq, group)
             for name in b[group]:
                 x, y = a[group][name], b[group][name]
-                assert x.keys() == y.keys()
+                # The reference predates cost sensitivity (tests/test_cost_sensitivity.py).
+                assert set(x) - {"cost_sensitivity"} == set(y)
                 for key in y:
                     if key in ("curve", "daily_net_returns"):
                         assert [p["date"] for p in x[key]] == [p["date"] for p in y[key]]

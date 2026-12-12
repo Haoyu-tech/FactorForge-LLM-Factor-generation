@@ -2401,8 +2401,9 @@ async def get_factor_split_evaluation(
     evaluation_env = _split_evaluation_env(library_path, library_payload, factor_info)
 
     from quantaalpha.factors import held_out_results
-    from quantaalpha.factors.signal_cache import formula_revision
-    from quantaalpha.factors.split_evaluation import evaluate_factor_split, split_settings_key
+    from quantaalpha.factors.split_evaluation import (
+        evaluate_factor_split, split_result_is_current, split_settings_key,
+    )
     try:
         if split == "test":
             cached_result = held_out_results.read(PROJECT_ROOT, library_path, factor_id)
@@ -2413,14 +2414,12 @@ async def get_factor_split_evaluation(
             "valid": ("VALID_START_DATE", "VALID_END_DATE"),
             "test": ("TEST_START_DATE", "TEST_END_DATE"),
         }[split]
-        cached_before = bool(
-            not force
-            and isinstance(cached_result, dict)
-            and cached_result.get("formulaRevision", "") == formula_revision(factor_info.get("factor_expression", ""))
-            and cached_result.get("settingsKey")
-            == split_settings_key({**os.environ, **evaluation_env}, PROJECT_ROOT)
-            and str(cached_result.get("startDate")) == str(evaluation_env.get(start_key))
-            and str(cached_result.get("endDate")) == str(evaluation_env.get(end_key))
+        cached_before = not force and split_result_is_current(
+            cached_result,
+            expression=factor_info.get("factor_expression", ""),
+            start=evaluation_env.get(start_key),
+            end=evaluation_env.get(end_key),
+            settings_key=split_settings_key({**os.environ, **evaluation_env}, PROJECT_ROOT),
         )
         result = await asyncio.to_thread(
             evaluate_factor_split,
