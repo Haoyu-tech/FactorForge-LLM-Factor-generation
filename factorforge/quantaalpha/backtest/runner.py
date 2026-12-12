@@ -800,7 +800,7 @@ class BacktestRunner:
         ``transaction_cost``. The long-short leg is 50% long / 50% short.
         """
         from qlib.data import D
-        from quantaalpha.backtest.long_short_analytics import calculate_multi_frequency_analytics
+        from quantaalpha.backtest.long_short_analytics import calculate_multi_frequency_analytics, label_horizon
         from quantaalpha.market.profile import load_held_returns
 
         ls_config = self.config.get('backtest', {}).get('long_short', {})
@@ -829,10 +829,14 @@ class BacktestRunner:
         ppy = default_periods_per_year(
             {'MARKET_MODE': market_mode} if market_mode else None
         )
+        # P&L is dated on the session its return is earned, so it lines up
+        # with the Fama-French factors and the MAXSER-PR book.
         daily = calculate_multi_frequency_analytics(
             signal, realized, ('day',), quantile=quantile, min_positions=min_positions,
             transaction_cost=transaction_cost, short_borrow_rate=short_borrow_rate,
             periods_per_year=ppy,
+            label_horizon=label_horizon(self.config['dataset']['label']),
+            calendar=D.calendar(start_time=bt_config['start_time'], freq='day'),
         )['day']
         return {**daily['portfolio_analytics'], **daily['decile_analytics']}
 

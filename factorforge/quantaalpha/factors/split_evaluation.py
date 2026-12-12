@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from quantaalpha.backtest.asset_pricing import flatten_asset_pricing, regress_asset_pricing
-from quantaalpha.backtest.long_short_analytics import calculate_industry_aware_analytics
+from quantaalpha.backtest.long_short_analytics import calculate_industry_aware_analytics, label_horizon
 from quantaalpha.factors import held_out_results
 from quantaalpha.factors.signal_cache import (
     formula_revision,
@@ -40,7 +40,9 @@ SPLIT_ENV = {
 # Bump when the evaluation method itself changes (label, analytics, eligibility
 # rules) so every saved split result is recomputed once.
 # 2: a split is scored only on returns realized inside it; US uses ret_total.
-SPLIT_EVALUATION_VERSION = "2"
+# 3: P&L is dated on the session its return is earned (t+2), not the signal
+#    date, so Fama-French regressions and curves line up with the factors.
+SPLIT_EVALUATION_VERSION = "3"
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 
@@ -489,6 +491,10 @@ def evaluate_factor_split(
         min_positions=int(env.get("LONG_SHORT_MIN_POSITIONS", "20")),
         transaction_cost=float(env.get("LONG_SHORT_TRANSACTION_COST", "0.0005")),
         short_borrow_rate=float(env.get("LONG_SHORT_BORROW_RATE", "0")),
+        # P&L is dated on the session its return is earned, as the
+        # Fama-French factors are.
+        label_horizon=label_horizon(label_expression),
+        calendar=calendar,
     )
     if profile.mode == "crypto" and "funding_rate" in frame:
         from quantaalpha.data.binance_futures_adapter import funding_sensitivity

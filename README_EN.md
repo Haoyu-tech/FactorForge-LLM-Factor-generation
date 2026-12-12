@@ -22,7 +22,7 @@ Generate, evaluate and organize investment factors across **US equities, China A
 
 ## Factor results example
 
-A real saved evaluation of `Cash_Flow_Quality_Growth_Stability_252D` on the S&P 500 universe: test period **2015–2025**, with **monthly rebalancing**. The figure combines ten decile return curves, annualized net returns by decile, RankIC / RankICIR and long–short diagnostics.
+A real saved evaluation of `OP_HistPct_Momentum_Agreement_TR504_P60_MOM21_252_LOT20_DL20` on the S&P 500 universe, recomputed with the current evaluation code: test period **2015–2025**, with **daily rebalancing**. The figure combines ten decile return curves, annualized net returns by decile, RankIC / RankICIR and long–short diagnostics.
 
 ![FactorForge saved factor evaluation: decile returns and predictive statistics](docs/assets/factor-results-example.png)
 
@@ -30,9 +30,9 @@ A real saved evaluation of `Cash_Flow_Quality_Growth_Stability_252D` on the S&P 
 
 ![Factor interpretation, FF5 exposures and alpha diagnostics](docs/assets/factor-interpretation-example.png)
 
-**Interpretation audit:** the stored name and LLM narrative refer to cash flow and growth, but the expression ranks the 252-observation mean-to-standard-deviation ratio of Sales / Assets. It does not explicitly use operating cash flow or sales growth. The second figure explains the actual expression and includes saved FF5 diagnostics; the FF5 alpha p-value is approximately 0.099, above the conventional 5% threshold.
+**Interpretation audit:** the stored name matches the expression: where operating profitability sits within its own 504-day history (averaged over 60 days), 12-1 month price momentum, a penalty of up to 30% on names with a large recent daily return, and a 20-day linear decay. The predictive evidence is weak: RankIC is 0.0107 and the long–short portfolio returns −0.29% per year after costs. Its daily returns lean toward large, growth and conservative-investment stocks (FF5 loadings of −0.25 on SMB, −0.19 on HML and +0.12 on CMA; R² 0.31). The FF5 alpha is 0.24% per year with a p-value of about 0.90, far above the conventional 5% threshold.
 
-This is a visualization of an existing research result, not a live trading record or a claim of typical performance. Curves use saved sampled points; summary metrics come from the saved evaluation. Selected as the first available US factor with cached split curves, without ranking by returns.
+This is a visualization of an existing research result, not a live trading record or a claim of typical performance. Curves use saved sampled points; summary metrics come from the saved evaluation. Selected as the first S&P 500 factor with saved held-out results (the only one in its run), without ranking by returns.
 
 ## Overview
 
