@@ -26,6 +26,8 @@ from urllib.request import Request, urlopen
 import numpy as np
 import pandas as pd
 
+from quantaalpha.data.qlib_dump import dump_bin_script
+
 
 BASE_URL = "https://fapi.binance.com"
 ARCHIVE_URL = "https://data.binance.vision"
@@ -440,7 +442,7 @@ def build_binance_usdm_qlib(
 
     if len(full_ranges) < 2 or not membership:
         raise RuntimeError(f"Binance build produced too few usable contracts: {failures}")
-    dump_script = Path(project_root) / "tools" / "qlib-source" / "scripts" / "dump_bin.py"
+    dump_script = dump_bin_script(project_root)
     command = [
         sys.executable, str(dump_script), "dump_all", "--data_path", str(csv_staging),
         "--qlib_dir", str(bin_staging), "--freq", "day", "--date_field_name", "date",
