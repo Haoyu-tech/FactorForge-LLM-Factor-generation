@@ -7,6 +7,9 @@ import { formatNumber, getQualityBadgeClass } from '@/utils';
 import type { MarketMode } from '@/utils/factorPage';
 import { getFactorDetail, getFactorSplitEvaluation, EvaluationSplit, listTasks } from '@/services/api';
 import { RefreshCw } from 'lucide-react';
+import { AdmissionPanel } from '@/components/AdmissionPanel';
+import type { AdmissionView } from '@/services/api';
+import { isMiningTask } from '@/utils/taskSelection';
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
 interface FactorDetailProps {
@@ -21,6 +24,14 @@ interface FactorDetailProps {
   actions?: React.ReactNode;
   /** Called with the full detail once it has loaded. */
   onLoaded?: (factor: any) => void;
+}
+
+/** The detail response carries `admissionSummary`; a list row carries the same view as `admission`. */
+function admissionViewOf(factor: any): AdmissionView | null {
+  if (factor?.admissionSummary) return factor.admissionSummary;
+  const block = factor?.admission;
+  // The detail's raw library block uses snake_case keys; only the list row's view is usable as is.
+  return block && !('n' in block) && !('t_stat' in block) ? block : null;
 }
 
 function splitResultsOf(factor: any): Record<string, any> {
@@ -50,7 +61,8 @@ export const FactorDetail: React.FC<FactorDetailProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [curveFrequency, setCurveFrequency] = useState('');
   const [showBenchmark, setShowBenchmark] = useState(true);
-  const [evaluationSplit, setEvaluationSplit] = useState<EvaluationSplit>('test');
+  // Validation by default: the held-out test period is opened by hand.
+  const [evaluationSplit, setEvaluationSplit] = useState<EvaluationSplit>('valid');
   const [splitLoading, setSplitLoading] = useState(false);
   const [splitRefreshRequested, setSplitRefreshRequested] = useState(false);
   const [splitError, setSplitError] = useState<string | null>(null);
@@ -107,9 +119,9 @@ export const FactorDetail: React.FC<FactorDetailProps> = ({
     setFactor(listFactor);
     setLoadError(null);
     setSplitError(null);
-    setEvaluationSplit('test');
+    setEvaluationSplit('valid');
     setShowBenchmark(true);
-    setCurveFrequency(firstCurveFrequency(splitResultsOf(listFactor).test));
+    setCurveFrequency(firstCurveFrequency(splitResultsOf(listFactor).valid));
     (async () => {
       try {
         const resp = await getFactorDetail(factorId, library);
@@ -128,13 +140,13 @@ export const FactorDetail: React.FC<FactorDetailProps> = ({
         };
         setFactor(detail);
         onLoadedRef.current?.(detail);
-        const savedTest = detail.splitResults.test;
-        if (savedTest) {
-          setCurveFrequency(firstCurveFrequency(savedTest));
+        const savedValid = detail.splitResults.valid;
+        if (savedValid) {
+          setCurveFrequency(firstCurveFrequency(savedValid));
           const factorMarketMode = detail.marketMode || detail.market_mode || marketMode;
-          const benchmark = savedTest.benchmarkCurve || savedTest.benchmark_curve || [];
+          const benchmark = savedValid.benchmarkCurve || savedValid.benchmark_curve || [];
           if (factorMarketMode === 'us' && !benchmark.length) {
-            await loadSplitEvaluation(detail, 'test');
+            await loadSplitEvaluation(detail, 'valid');
           }
         }
       } catch (error: any) {
@@ -161,9 +173,10 @@ export const FactorDetail: React.FC<FactorDetailProps> = ({
     if (split === 'test') {
       try {
         const taskResponse = await listTasks();
+        // Only a mining run locks the test split; a running backtest does not.
         const miningActive = Boolean(
           taskResponse.success && taskResponse.data?.tasks?.some(
-            (task: any) => task.status === 'running' || task.status === 'pending'
+            (task: any) => isMiningTask(task) && (task.status === 'running' || task.status === 'pending')
           )
         );
         if (miningActive) {
@@ -239,6 +252,9 @@ export const FactorDetail: React.FC<FactorDetailProps> = ({
             </code>
           </div>
         </div>
+
+        {/* Admission test: list payload first, full detail once loaded */}
+        <AdmissionPanel admission={admissionViewOf(selectedFactor)} />
 
         {/* Formulation */}
         {(selectedFactor.factorFormulation || selectedFactor.factor_formulation) && (

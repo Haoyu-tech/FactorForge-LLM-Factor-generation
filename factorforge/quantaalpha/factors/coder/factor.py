@@ -94,11 +94,12 @@ class FactorFBWorkspace(FBWorkspace):
         self.raise_exception = raise_exception
 
     def hash_func(self, data_type: str = "Debug") -> str:
-        return (
-            md5_hash(data_type + self.code_dict["factor.py"])
-            if ("factor.py" in self.code_dict and not self.raise_exception)
-            else None
-        )
+        from quantaalpha.factors.signal_cache import formula_revision
+
+        code = self.code_dict.get("factor.py")
+        if code is None or self.raise_exception:
+            return None
+        return md5_hash(data_type + code + formula_revision(code))
 
     @cache_with_pickle(hash_func)
     def execute(self, data_type: str = "Debug") -> Tuple[str, pd.DataFrame]:

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import type { MarketId } from '@/utils/markets';
 import { Settings } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/Card';
 import { Textarea } from '@/components/ui/Textarea';
@@ -125,12 +126,15 @@ export const InputPanel: React.FC<InputPanelProps> = ({ onSubmit, isRunning }) =
                   <select
                     value={config.market}
                     onChange={(e) =>
-                      setConfig({ ...config, market: e.target.value as 'csi500' | 'sp500' })
+                      setConfig({ ...config, market: e.target.value as MarketId })
                     }
                     className="w-full rounded-md border border-input bg-background px-3 py-1.5 text-sm"
                   >
                     <option value="csi500">CSI 500 (中证500)</option>
                     <option value="sp500">S&P 500</option>
+                    <option value="crsp_all">CRSP all common stocks</option>
+                    <option value="crsp_all_p5">CRSP common stocks, price ≥ $5</option>
+                    <option value="crsp_top3000">CRSP top 3000 firms</option>
                   </select>
                 </div>
 

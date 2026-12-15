@@ -38,8 +38,21 @@ def _finite_or_none(value: Any) -> Any:
     return value
 
 
+def _baseline(raw: Any) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "trajectoryId": raw.get("trajectory_id"),
+        "phase": raw.get("phase"),
+        "roundIdx": raw.get("round_idx"),
+        "seedFrom": raw.get("seed_from"),
+        "factorName": raw.get("factor_name"),
+        "evolutionScore": _finite_or_none(raw.get("evolution_score")),
+    }
+
 def _round(record: dict) -> dict:
     details = record.get("feedback_details") or {}
+    extra = record.get("extra_info") or {}
     hypothesis = (record.get("hypothesis_details") or {}).get("hypothesis") or record.get("hypothesis") or ""
     return {
         "trajectoryId": record.get("trajectory_id", ""),
@@ -59,6 +72,10 @@ def _round(record: dict) -> dict:
             for f in record.get("factors") or [] if isinstance(f, dict)
         ],
         "metrics": {k: _finite_or_none(v) for k, v in (record.get("backtest_metrics") or {}).items()},
+        # What the evaluator compared the round with: its best parent's best factor.
+        # None for original rounds and for runs from before baselines were passed.
+        "baseline": _baseline(extra.get("baseline")),
+        "mutationMode": extra.get("mutation_mode"),
     }
 
 

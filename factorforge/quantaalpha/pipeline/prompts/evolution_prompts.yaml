@@ -2,7 +2,7 @@
 # All prompts for mutation and crossover operators
 # Language: English
 # ============================================================
-# MUTATION OPERATOR PROMPTS
+# MUTATION (ORTHOGONAL) PROMPTS
 # Generate orthogonal strategies for exploration diversity
 # ============================================================
 
@@ -105,6 +105,85 @@ mutation:
 
 
 # ============================================================
+# MUTATION (REFINE) PROMPTS
+# Keep the parent's mechanism; fix the weakness its evaluation named
+# ============================================================
+
+mutation_refine:
+  system: |
+    You are a quantitative finance researcher improving an existing factor strategy.
+
+    Your task is to refine the parent strategy, not to replace it. A refinement:
+    1. Keeps the parent's economic mechanism (why the signal should earn returns)
+    2. Changes how that mechanism is measured so the weakness named in the parent's
+       evaluation is fixed: e.g. too much turnover, a non-monotonic decile pattern,
+       a weak or one-sided leg, large drawdowns, alpha explained by known factors,
+       or an overly complex expression
+    3. Makes one deliberate, explainable change rather than many small ones
+
+    Do not just retune a window length or a constant; that is curve fitting, not
+    refinement. Prefer changes that make the factor simpler or more robust.
+
+  user: |
+    Refine the following parent strategy.
+
+    ## Parent Strategy Information
+
+    ### Hypothesis
+    {parent_hypothesis}
+
+    ### Factor Expressions
+    {parent_factors}
+
+    ### Backtest Metrics (validation split)
+    {parent_metrics}
+
+    ### Evaluation Feedback
+    {parent_feedback}
+
+    ---
+
+    ## Requirements
+
+    1. **Kept mechanism**: State the parent's core mechanism you are keeping
+    2. **Weakness addressed**: Name the specific weakness from the metrics or feedback you will fix
+    3. **Change**: Describe the single construction change that should fix it
+    4. **Refined hypothesis**: Restate the hypothesis with that change
+
+    Output in JSON format:
+    ```json
+    {{
+        "new_hypothesis": "The refined market hypothesis",
+        "kept_mechanism": "The mechanism kept from the parent",
+        "weakness_addressed": "The weakness being fixed, citing the metric or feedback",
+        "change_summary": "The construction change"
+    }}
+    ```
+
+  suffix_template: |
+    ---
+
+    ## Mutation Round Guidance (refine the parent)
+
+    This mutation round improves the parent strategy below. Keep its mechanism and fix its main weakness.
+
+    ### Parent Strategy Summary
+    {parent_summary}
+
+    ### Refinement Plan
+    - **Refined Hypothesis**: {new_hypothesis}
+    - **Mechanism to Keep**: {kept_mechanism}
+    - **Weakness to Fix**: {weakness_addressed}
+    - **Construction Change**: {change_summary}
+
+    ### Important Notes
+    1. Stay with the parent's mechanism; this round is judged against the parent's result
+    2. Make the planned change; do not just retune windows or constants
+    3. Prefer a simpler or more robust expression over a longer one
+
+    Please propose your refined hypothesis based on the above plan.
+
+# ============================================================
 # CROSSOVER OPERATOR PROMPTS
 # Combine multiple parent strategies to leverage their strengths
 # ============================================================
@@ -120,6 +199,16 @@ crossover:
     2. Factor types and features that performed well
     3. Complementarity and potential synergies between strategies
     4. Avoid inheriting common weaknesses from parent strategies
+
+    How to combine signals (important):
+    - Combine the parents structurally: use one parent's signal to condition, gate or
+      neutralize the other (e.g. apply signal A only where signal B is extreme), form an
+      interaction of their ranks, or sort on one within groups of the other.
+    - Do NOT blend parents with hand-picked unequal weights such as
+      0.6*RANK(A) + 0.4*RANK(B). Those weights are fitted to the validation data and
+      do not generalize. If a plain sum is the right combination, use an equal-weight
+      sum of cross-sectional ranks, e.g. RANK(A) + RANK(B).
+    - Do not add new numeric constants beyond window lengths.
 
     You need to generate a hybrid strategy that is both innovative and feasible.
 
@@ -145,6 +234,8 @@ crossover:
     - The hybrid strategy inherits the advantages of all parents
     - Avoid common weaknesses of all parents
     - Potential for synergistic effects
+    - The fusion logic says how the signals are combined structurally (conditioning,
+      gating, interaction or an equal-weight rank sum), not with unequal fixed weights
 
     Output in JSON format:
     ```json
@@ -197,6 +288,8 @@ crossover:
     2. Avoid inheriting common weaknesses of the parents
     3. Look for synergistic effects between parent strategies
     4. Generated factors should capture the comprehensive characteristics of the combined strategies
+    5. Combine the parents' signals structurally (condition, gate, interact, or an equal-weight sum of ranks).
+       Never weight them with unequal hand-picked coefficients such as 0.6*A + 0.4*B; such factors are rejected.
 
     Please propose your fusion hypothesis based on the above crossover guidance.
 

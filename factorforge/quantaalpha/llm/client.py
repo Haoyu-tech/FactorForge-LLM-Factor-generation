@@ -230,6 +230,7 @@ def _report_token_usage(
     source: str,
     model: str | None = None,
     cost_usd: Any = None,
+    counts_as_call: bool = True,
 ) -> None:
     """Print one machine-readable usage line per LLM call.
 
@@ -251,6 +252,10 @@ def _report_token_usage(
         "source": source,
         "transport": _transport_for(source),
     }
+    if not counts_as_call:
+        # A second model inside the same call (e.g. a CLI side request):
+        # its tokens and cost count, but it is not another call.
+        record["calls"] = 0
     if model:
         record["model"] = model
     try:
@@ -1072,20 +1077,36 @@ class APIBackend:
                 int(usage.get(key) or 0)
                 for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
             )
-            # Prefer the model the CLI says it actually served, since the
-            # configured value may be an alias such as "opus"; fall back to the
-            # configured name when the payload does not report one.
+            # The CLI can serve one call with several models: on large prompts
+            # it makes a small Haiku side request alongside the configured
+            # model, and modelUsage may list that side model first. Report
+            # each model with its own tokens and cost, so the configured model
+            # is not mislabelled as the side model.
             served = payload.get("modelUsage")
-            reported_model = (
-                next(iter(served), None) if isinstance(served, dict) and served else None
-            )
-            _report_token_usage(
-                prompt_tokens,
-                usage.get("output_tokens"),
-                source="claude_cli",
-                model=reported_model or LLM_SETTINGS.claude_cli_model.strip() or None,
-                cost_usd=payload.get("total_cost_usd"),
-            )
+            if isinstance(served, dict) and served and all(isinstance(v, dict) for v in served.values()):
+                ranked = sorted(
+                    served.items(),
+                    key=lambda item: (float(item[1].get("costUSD") or 0), int(item[1].get("outputTokens") or 0)),
+                    reverse=True,
+                )
+                for rank, (served_model, stats) in enumerate(ranked):
+                    _report_token_usage(
+                        sum(int(stats.get(key) or 0) for key in
+                            ("inputTokens", "cacheCreationInputTokens", "cacheReadInputTokens")),
+                        stats.get("outputTokens"),
+                        source="claude_cli",
+                        model=served_model,
+                        cost_usd=stats.get("costUSD"),
+                        counts_as_call=rank == 0,
+                    )
+            else:
+                _report_token_usage(
+                    prompt_tokens,
+                    usage.get("output_tokens"),
+                    source="claude_cli",
+                    model=LLM_SETTINGS.claude_cli_model.strip() or None,
+                    cost_usd=payload.get("total_cost_usd"),
+                )
         if json_mode:
             result = json.dumps(robust_json_parse(result), ensure_ascii=False)
         return result

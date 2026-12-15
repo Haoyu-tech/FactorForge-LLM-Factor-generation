@@ -101,38 +101,105 @@ class StrategyTrajectory:
         coverage = self.backtest_metrics.get("evolution_score_coverage", 0) or 0
         return score is not None and score > 0 and coverage > 0
     
-    def to_summary_text(self) -> str:
-        """Generate a concise summary for use in prompts."""
-        parts = []
-        
-        # Hypothesis
-        if self.hypothesis:
-            parts.append(f"Hypothesis: {self.hypothesis[:500]}...")
+    def planning_direction_ids(self) -> list[int]:
+        """Planning directions this trajectory descends from.
 
-        # Factors
-        if self.factors:
-            factor_strs = []
-            for f in self.factors[:5]:  # Limit to 5 factors
-                name = f.get("name", "unknown")
-                expr = f.get("expression", "")[:100]
-                factor_strs.append(f"  - {name}: {expr}")
-            parts.append("Factors:\n" + "\n".join(factor_strs))
+        ``direction_id`` is only the branch slot inside a round (mutation and
+        crossover number their tasks 0, 1, ...), so lineage is kept separately.
+        Pools written before lineage was recorded fall back to the original
+        round's slot, which there is the planning direction.
+        """
+        recorded = self.extra_info.get("planning_direction_ids")
+        if isinstance(recorded, list):
+            return [int(d) for d in recorded]
+        return [self.direction_id] if self.phase == RoundPhase.ORIGINAL else []
 
-        # Metrics
-        if self.backtest_metrics:
-            metrics_str = ", ".join(
-                f"{k}={v:.4f}" for k, v in self.backtest_metrics.items()
-                if v is not None
+    def feedback_text(self) -> str:
+        """The evaluator's full feedback: structured fields when kept, else the raw text."""
+        d = self.feedback_details or {}
+        parts = [
+            f"{label}: {d[key]}"
+            for key, label in (
+                ("observations", "Observations"),
+                ("hypothesis_evaluation", "Evaluation"),
+                ("new_hypothesis", "Suggested next hypothesis"),
+                ("reason", "Reasoning"),
             )
-            if metrics_str:
-                parts.append(f"Metrics: {metrics_str}")
+            if d.get(key)
+        ]
+        if "decision" in d:
+            parts.append(f"Accepted as best result: {d['decision']}")
+        return "\n".join(parts) if parts else (self.feedback or "")
 
-        # Feedback
-        if self.feedback:
-            parts.append(f"Feedback: {self.feedback[:300]}...")
-        
+    def to_summary_text(self) -> str:
+        """Summary for prompts: the full hypothesis, every factor and the full feedback."""
+        parts = []
+        if self.hypothesis:
+            parts.append(f"Hypothesis: {self.hypothesis}")
+        if self.factors:
+            factor_strs = [
+                f"  - {f.get('name', 'unknown')}: {f.get('expression', '')}"
+                for f in self.factors
+            ]
+            parts.append("Factors:\n" + "\n".join(factor_strs))
+        metrics_str = ", ".join(f"{k}={v:.4f}" for k, v in self.prompt_metrics().items())
+        if metrics_str:
+            parts.append(f"Metrics: {metrics_str}")
+        admission = self.admission_text()
+        if admission:
+            parts.append(admission)
+        feedback = self.prompt_feedback()
+        if feedback:
+            parts.append(f"Feedback:\n{feedback}")
         return "\n\n".join(parts)
-    
+
+    def is_archived(self) -> bool:
+        """True for a factor loaded from the archive of earlier runs."""
+        return bool(self.extra_info.get("archive_expression"))
+
+    def prompt_metrics(self) -> dict[str, float]:
+        """The metrics a prompt may show.
+
+        None for an archived factor: its stored metrics and feedback come from
+        the four-year validation score, which barely predicts itself, so a
+        prompt shows it by its admission test (``admission_text``) only. The
+        metrics stay on the trajectory for selection.
+        """
+        if self.is_archived():
+            return {}
+        return {
+            k: v for k, v in (self.backtest_metrics or {}).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+
+    def prompt_feedback(self) -> str:
+        """The evaluator's feedback a prompt may show; none for an archived factor."""
+        return "" if self.is_archived() else self.feedback_text()
+
+    def admission_text(self) -> str:
+        """The admission-test result of an archived factor, for the refine prompt."""
+        a = self.extra_info.get("admission") or {}
+        t, bar = a.get("t_stat"), a.get("bar")
+        if not isinstance(t, (int, float)) or not isinstance(bar, (int, float)):
+            return ""
+        verdict = "admitted" if a.get("admitted") else "not admitted"
+        text = (
+            f"Admission test: Newey-West t of the mean monthly Rank IC = {t:.2f}"
+            + (f" over {a['months']} months" if a.get("months") else "")
+            + f"; the bar was |t| >= {bar:.2f} at N = {a.get('n')} factors tried -> {verdict}."
+        )
+        if isinstance(a.get("jkp_percentile"), (int, float)):
+            text += (f" Its |t| is above {a['jkp_percentile']:.0%} of the {a.get('jkp_count')} JKP "
+                     "characteristics run through the same test.")
+        if isinstance(a.get("slope_with_jkp_t"), (int, float)):
+            text += f" Fama-MacBeth slope t with all JKP characteristics as controls: {a['slope_with_jkp_t']:.2f}"
+            if isinstance(a.get("jkp_slope_bar"), (int, float)):
+                text += (f" (admission needs at least {a['jkp_slope_bar']:.1f} in the direction of the Rank IC; "
+                         + ("met" if a.get("clears_jkp_slope") else "NOT met: the factor adds too little beyond "
+                            "the published characteristics") + ")")
+            text += "."
+        return text
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization."""
         d = asdict(self)

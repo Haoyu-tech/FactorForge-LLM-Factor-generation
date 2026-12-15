@@ -31,9 +31,10 @@ def _rank_within_dates_inplace(values: np.ndarray, date_codes: np.ndarray, chunk
     """Replace each column with its per-date pct rank minus 0.5, in place.
 
     Equivalent to ``groupby(date).transform(lambda x: x.rank(pct=True) - 0.5
-    if len(x) > 1 else 0)`` per column (average ties, NaN kept as NaN, single-row
-    dates set to 0), but vectorized and processed a few columns at a time so
-    no full-size float64 temporary is created.
+    if x.count() > 1 else x * 0)`` per column (average ties, NaN kept as NaN,
+    a date with at most one non-missing value set to 0), but vectorized and
+    processed a few columns at a time so no full-size float64 temporary is
+    created.
     """
     if values.size == 0:
         return
@@ -43,7 +44,13 @@ def _rank_within_dates_inplace(values: np.ndarray, date_codes: np.ndarray, chunk
         block = pd.DataFrame(values[:, start:stop])
         ranked = block.groupby(date_codes, sort=False).rank(pct=True).to_numpy(dtype=np.float64)
         ranked -= 0.5
-        ranked[single_row_date] = 0.0
+        missing = np.isnan(values[:, start:stop])
+        if missing.any():
+            # Count only the values present on each date.
+            present = block.notna().groupby(date_codes, sort=False).transform("sum").to_numpy()
+            ranked[(present <= 1) & ~missing] = 0.0
+        else:
+            ranked[single_row_date] = 0.0
         values[:, start:stop] = ranked
 
 
@@ -107,8 +114,13 @@ class BacktestRunner:
             min_train_years: int = 10,
             portfolio_optimization: bool = False,
             correlation_pruning: bool = False,
-            correlation_threshold: float = 0.85) -> Dict:
-        """Run full backtest; returns metrics dict."""
+            correlation_threshold: float = 0.85,
+            run_id: Optional[str] = None) -> Dict:
+        """Run full backtest; returns metrics dict.
+
+        ``run_id`` is written into the metrics file so the caller can load
+        this run's result from the shared output folder.
+        """
         start_time_total = time.time()
         self._init_qlib()
         self._enforce_valid_test_gap()
@@ -154,6 +166,16 @@ class BacktestRunner:
                 computed_factors = computed_factors.astype(np.float32)
             n_computed = len(computed_factors.columns) if computed_factors is not None and not computed_factors.empty else 0
             print(f"[2/4] Computed custom factors: {n_computed}")
+            # Month-end factor values for the JKP 153 R^2 table, taken before
+            # correlation pruning so every factor that entered gets a row.
+            self._jkp_factor_snapshot = None
+            if n_computed and self._jkp_r2_enabled():
+                try:
+                    from quantaalpha.backtest.jkp_r2 import month_end_snapshot
+                    test_start, test_end = self.config['dataset']['segments']['test']
+                    self._jkp_factor_snapshot = month_end_snapshot(computed_factors, test_start, test_end)
+                except Exception as exc:  # the R^2 table must never fail a backtest
+                    logger.warning(f"JKP R^2 factor snapshot failed: {exc}")
             if correlation_pruning and n_computed > 1:
                 from quantaalpha.backtest.correlation_pruning import prune_correlated_factors
                 from quantaalpha.backtest.factor_loader import assess_factor_quality
@@ -213,6 +235,9 @@ class BacktestRunner:
         else:
             logger.debug("[2/4] No custom factors, skip")
 
+        self._jkp_kept_factors = (
+            set(map(str, computed_factors.columns)) if computed_factors is not None else set()
+        )
         dataset = self._create_dataset(factor_expressions, computed_factors)
         # The dataset holds its own preprocessed copy; release the raw panel
         # before model training so the two never coexist in memory.
@@ -245,10 +270,42 @@ class BacktestRunner:
         self._print_results(metrics, total_time)
         self._save_results(metrics, exp_name, factor_source or self.config['factor_source']['type'], 
                           len(factor_expressions) + n_custom_used, total_time,
-                          output_name=output_name)
+                          output_name=output_name, run_id=run_id)
         
         return metrics
     
+    def _jkp_r2_enabled(self) -> bool:
+        market_mode = str(
+            self.config.get('data', {}).get('market_mode') or os.environ.get('MARKET_MODE', 'us')
+        ).strip().lower()
+        flag = str(os.environ.get('BACKTEST_JKP_R2', '1')).strip().lower()
+        return market_mode == 'us' and flag not in ('0', 'false', 'no', 'off')
+
+    def _jkp_r2_metrics(self, pred: pd.Series) -> Dict[str, Any]:
+        """R^2 of each factor and of the traded signal, alone and with the JKP 153."""
+        from quantaalpha.backtest.jkp_r2 import jkp_r2_report, month_end_snapshot
+
+        test_start, test_end = self.config['dataset']['segments']['test']
+        signal = pred.iloc[:, 0] if isinstance(pred, pd.DataFrame) else pred
+        model_snapshot = month_end_snapshot(signal.rename('__model_signal__'), test_start, test_end)
+        signals = model_snapshot
+        factor_snapshot = getattr(self, '_jkp_factor_snapshot', None)
+        if factor_snapshot is not None and not factor_snapshot.empty:
+            signals = model_snapshot.join(factor_snapshot, how='left')
+        kinds = {name: 'factor' for name in signals.columns}
+        kinds['__model_signal__'] = 'model'
+        project_root = Path(__file__).resolve().parents[2]
+        report = jkp_r2_report(
+            signals, kinds, test_start, test_end, os.environ, project_root,
+            # Stocks the strategy could trade at each month end.
+            universe=model_snapshot.index[model_snapshot['__model_signal__'].notna()],
+            kept=getattr(self, '_jkp_kept_factors', None),
+        )
+        for row in report.get('signals', []):
+            if row['name'] == '__model_signal__':
+                row['name'] = 'Model signal'
+        return report
+
     def _load_factors(self) -> Tuple[Dict[str, str], List[Dict]]:
         from .factor_loader import FactorLoader
         
@@ -512,9 +569,14 @@ class BacktestRunner:
             raise ValueError("No rows after index alignment; cannot run backtest")
         # Preprocess in one float32 buffer instead of concat/fillna/replace/
         # per-column groupby-lambda/copy, each of which duplicated the whole
-        # multi-GB panel. Semantics are unchanged: NaN/inf features -> 0, then
-        # per-date pct-rank - 0.5 (0 for single-stock dates) on all rows, then
-        # drop rows with a missing label and rank the label the same way.
+        # multi-GB panel: NaN/inf features -> 0, then per-date pct-rank - 0.5
+        # (0 for single-stock dates) on all rows, then rank the label the same
+        # way among the names that have one.
+        #
+        # Rows with a missing label are kept. Whether a name's future return
+        # exists (it may delist) is unknown when its prediction is made, so it
+        # must not decide which names are predicted. The model fits only on
+        # rows with a label (ExpandingQlibModel drops the rest).
         feature_cols = list(features_df.columns)
         label_cols = list(label_df.columns)
         row_index = features_df.index
@@ -526,12 +588,6 @@ class BacktestRunner:
 
         label_values = label_df.to_numpy(dtype=np.float64, copy=True)
         del label_df
-        keep = ~np.isnan(label_values).any(axis=1)
-        if not keep.all():
-            feature_values = feature_values[keep]
-            label_values = label_values[keep]
-            row_index = row_index[keep]
-            date_codes = pd.factorize(row_index.get_level_values(0))[0]
         _rank_within_dates_inplace(label_values, date_codes)
 
         logger.debug(f"  Rows after preprocessing: {len(row_index)}")
@@ -744,7 +800,7 @@ class BacktestRunner:
         ``transaction_cost``. The long-short leg is 50% long / 50% short.
         """
         from qlib.data import D
-        from quantaalpha.backtest.long_short_analytics import calculate_multi_frequency_analytics
+        from quantaalpha.backtest.long_short_analytics import calculate_multi_frequency_analytics, label_horizon
         from quantaalpha.market.profile import load_held_returns
 
         ls_config = self.config.get('backtest', {}).get('long_short', {})
@@ -773,10 +829,14 @@ class BacktestRunner:
         ppy = default_periods_per_year(
             {'MARKET_MODE': market_mode} if market_mode else None
         )
+        # P&L is dated on the session its return is earned, so it lines up
+        # with the Fama-French factors and the MAXSER-PR book.
         daily = calculate_multi_frequency_analytics(
             signal, realized, ('day',), quantile=quantile, min_positions=min_positions,
             transaction_cost=transaction_cost, short_borrow_rate=short_borrow_rate,
             periods_per_year=ppy,
+            label_horizon=label_horizon(self.config['dataset']['label']),
+            calendar=D.calendar(start_time=bt_config['start_time'], freq='day'),
         )['day']
         return {**daily['portfolio_analytics'], **daily['decile_analytics']}
 
@@ -855,7 +915,13 @@ class BacktestRunner:
             from quantaalpha.market.profile import (
                 apply_market_eligibility, eligibility_fields, get_market_profile,
             )
-            profile = get_market_profile()
+            # The universe is the one this backtest's data was loaded for, not
+            # whatever QLIB_MARKET the calling process happens to carry.
+            profile_env = dict(os.environ)
+            configured_market = (self.config.get('data') or {}).get('market')
+            if configured_market:
+                profile_env['QLIB_MARKET'] = str(configured_market)
+            profile = get_market_profile(profile_env)
             instruments = D.instruments(profile.instrument)
             market_fields = profile.qlib_classification_fields + eligibility_fields(profile)
             industry_frame = D.features(
@@ -944,6 +1010,24 @@ class BacktestRunner:
                         metrics['asset_pricing'] = regress_asset_pricing(long_short_daily, wrds_root)
                         metrics['asset_pricing_source'] = 'wrds_fama_french' 
             
+            if profile.mode == 'us' and self._jkp_r2_enabled():
+                jkp_start = time.time()
+                try:
+                    metrics['jkp_r2'] = self._jkp_r2_metrics(pred)
+                except Exception as exc:  # the R^2 table must never fail a backtest
+                    logger.warning(f"JKP R^2 analysis failed: {exc}")
+                    metrics['jkp_r2'] = {'available': False, 'reason': str(exc)}
+                report = metrics['jkp_r2']
+                if report.get('available'):
+                    print(f"  JKP 153 R^2 ({time.time() - jkp_start:.0f}s, monthly cross-section, avg adj R^2):")
+                    for row in report['signals']:
+                        if row.get('months'):
+                            print(f"    {row['name'][:48]:<48} alone {row['adj_r2_signal']:.4f}  "
+                                  f"JKP {row['adj_r2_jkp']:.4f}  JKP+f {row['adj_r2_combined']:.4f}  "
+                                  f"dR2 {row['delta_adj_r2']:+.4f} (t={row['delta_adj_r2_t']:.2f})")
+                else:
+                    print(f"  JKP 153 R^2 skipped: {report.get('reason')}")
+
             # Save the already-normalized prediction rather than asking
             # SignalRecord to call model.predict() a second time and recreate
             # the mixed-type index. Save the matching label explicitly too so
@@ -1174,7 +1258,7 @@ class BacktestRunner:
     
     def _save_results(self, metrics: Dict, exp_name: str, 
                      factor_source: str, num_factors: int, elapsed: float,
-                     output_name: Optional[str] = None):
+                     output_name: Optional[str] = None, run_id: Optional[str] = None):
         """Save results."""
         output_dir = Path(self.config['experiment'].get('output_dir', './backtest_v2_results'))
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1198,7 +1282,9 @@ class BacktestRunner:
             },
             "elapsed_seconds": elapsed
         }
-        
+        if run_id:
+            result_data["run_id"] = str(run_id)
+
         with open(output_path, 'w', encoding='utf-8') as f:
             json.dump(result_data, f, ensure_ascii=False, separators=(',', ':'))
         

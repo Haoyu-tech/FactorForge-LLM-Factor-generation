@@ -19,9 +19,9 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
+    "forceConsistentCasingInFileNames": true,
 
-    /* Path alias */
-    "baseUrl": ".",
+    /* Path alias (resolved relative to this file; baseUrl is deprecated in TS 6) */
     "paths": {
       "@/*": ["./src/*"]
     }

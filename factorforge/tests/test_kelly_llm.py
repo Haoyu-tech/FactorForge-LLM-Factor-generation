@@ -67,8 +67,8 @@ def test_merge_rejects_disjoint_universes():
         KL.merge_llm_factors(panel, KL.to_monthly(_daily()))
 
 
-def test_kelly_runner_trains_on_kelly_plus_llm_factors(tmp_path, monkeypatch):
-    from quantaalpha.backtest import kelly_expanding as KE
+def _synthetic_kelly_panel(tmp_path):
+    """A 1990-2012 panel whose next-month return follows a hidden signal."""
     from quantaalpha.data.kelly_adapter import EXPECTED_FACTOR_COUNT
 
     rng = np.random.default_rng(0)
@@ -86,6 +86,27 @@ def test_kelly_runner_trains_on_kelly_plus_llm_factors(tmp_path, monkeypatch):
     panel["me"] = 100.0
     panel_path = tmp_path / "panel.parquet"
     panel.to_parquet(panel_path, index=False)
+    return panel_path, keys, signal, rng
+
+
+def _hermetic_retention(monkeypatch):
+    # Retention prunes the real project's mlruns; keep the tests hermetic.
+    from quantaalpha.backtest import retention
+    monkeypatch.setattr(retention, "enforce_backtest_retention", lambda *args, **kwargs: {})
+
+
+_SEGMENTS = dict(
+    retrain_months=12, min_train_years=3,
+    train_start="1990-01-01", train_end="2005-12-31", valid_start="2006-01-01",
+    valid_end="2009-12-31", test_start="2010-01-01", test_end="2012-12-31",
+)
+
+
+def test_kelly_runner_trains_on_kelly_plus_llm_factors(tmp_path, monkeypatch):
+    from quantaalpha.backtest import kelly_expanding as KE
+    from quantaalpha.data.kelly_adapter import EXPECTED_FACTOR_COUNT
+
+    panel_path, keys, signal, rng = _synthetic_kelly_panel(tmp_path)
 
     # Daily LLM factor: the predictive signal on each month's last session,
     # with a noisy earlier session that the monthly alignment must ignore.
@@ -97,17 +118,15 @@ def test_kelly_runner_trains_on_kelly_plus_llm_factors(tmp_path, monkeypatch):
     monkeypatch.setattr(KL, "compute_llm_daily_factors",
                         lambda *args, **kwargs: (daily, [{"factor_name": "signal"}]))
 
-    # Retention prunes the real project's mlruns; keep the test hermetic.
-    from quantaalpha.backtest import retention
-    monkeypatch.setattr(retention, "enforce_backtest_retention", lambda *args, **kwargs: {})
+    _hermetic_retention(monkeypatch)
 
     output = KE.run_expanding_backtest(
-        panel_path, tmp_path / "out", model_type="lasso", retrain_months=12, min_train_years=3,
-        train_start="1990-01-01", train_end="2005-12-31", valid_start="2006-01-01",
-        valid_end="2009-12-31", test_start="2010-01-01", test_end="2012-12-31",
+        panel_path, tmp_path / "out", model_type="lasso", **_SEGMENTS,
         portfolio_mode="long_short", llm_factor_json="lib.json", llm_config="cfg.yaml",
+        run_id="task-k",
     )
     result = json.loads(output.read_text())
+    assert result["run_id"] == "task-k"
     assert output.name.startswith("kelly_jkp_llm_expanding_")
     assert result["factor_source"] == "kelly_llm"
     llm = result["metrics"]["llm_factors"]
@@ -116,3 +135,28 @@ def test_kelly_runner_trains_on_kelly_plus_llm_factors(tmp_path, monkeypatch):
     assert result["metrics"]["kelly_factor_count_last"] == EXPECTED_FACTOR_COUNT
     # The LLM column carries the signal, so the out-of-sample rank IC is clearly positive.
     assert result["metrics"]["Rank IC"] > 0.3
+
+
+@pytest.mark.parametrize("model, saves", [("lasso", True), ("pls5", True), ("lightgbm", False)])
+def test_kelly_runner_saves_linear_model_coefficients(tmp_path, monkeypatch, model, saves):
+    from quantaalpha.backtest import kelly_expanding as KE
+
+    panel_path, *_ = _synthetic_kelly_panel(tmp_path)
+    _hermetic_retention(monkeypatch)
+    output = KE.run_expanding_backtest(
+        panel_path, tmp_path / "out", model_type=model, **_SEGMENTS, transaction_cost=0.001,
+    )
+    result = json.loads(output.read_text())
+    assert result["config"]["transaction_cost"] == 0.001
+    assert result["config"]["correlation_pruning"] is False
+    path = tmp_path / "out" / f"{result['experiment_name']}_coefficients.parquet"
+    assert path.exists() == saves
+    assert result["metrics"]["coefficients_file"] == (path.name if saves else None)
+    if saves:
+        coefficients = pd.read_parquet(path)
+        assert list(coefficients.columns) == ["refit_date", "factor", "coef"]
+        # Yearly refits in 2010, 2011 and 2012, each with every factor in the model.
+        assert coefficients["refit_date"].nunique() == 3
+        last = coefficients[coefficients["refit_date"] == coefficients["refit_date"].max()]
+        assert list(last["factor"]) == result["config"]["selected_factors_last"]
+        assert np.isfinite(coefficients["coef"]).all()

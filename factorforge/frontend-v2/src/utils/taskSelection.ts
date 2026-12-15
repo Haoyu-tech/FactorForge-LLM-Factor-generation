@@ -18,8 +18,11 @@ export function isTerminalStatus(status: TaskStatus | string | undefined): boole
   return status === 'completed' || status === 'failed' || status === 'cancelled';
 }
 
-/** Mining tasks only; the backend's list also carries backtest tasks. */
-function isMiningTask(task: any): boolean {
+/**
+ * Mining tasks only; the backend's list also carries backtests, data builds and
+ * benchmark runs. The backend's `_is_mining_task` uses the same rule.
+ */
+export function isMiningTask(task: any): boolean {
   return task?.type !== 'backtest' && task?.config && 'direction' in task.config;
 }
 

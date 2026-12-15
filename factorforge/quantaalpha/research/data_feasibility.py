@@ -31,7 +31,7 @@ from quantaalpha.research.source_registry import (
 )
 
 MARKET_NAMES = {
-    "us": "US equities (historical S&P 500 members, CRSP prices and point-in-time Compustat quarterly data)",
+    "us": "US equities (S&P 500 or CRSP all-common-stock universes, CRSP prices and point-in-time Compustat quarterly data)",
     "cn": "China A shares (local DuckDB daily data, Tushare-style fields)",
     "crypto": "Binance USD-M USDT perpetual futures (daily bars and funding)",
 }
@@ -44,7 +44,7 @@ FIELD_DESCRIPTIONS = {
     "factor": "price adjustment factor", "change": "close-to-close return",
     "ret_total": "total return including dividends (CRSP RET)",
     "delist_return": "CRSP delisting return on the delisting date",
-    "return": "close-to-close return",
+    "return": "daily return from the split-adjusted close, $close / DELAY($close, 1) - 1 (excludes dividends)",
     # US Compustat quarterly, point in time from rdq
     "atq": "total assets (quarterly)", "saleq": "sales (quarterly)", "niq": "net income (quarterly)",
     "ceqq": "common (book) equity (quarterly)", "invtq": "inventories", "rectq": "receivables",

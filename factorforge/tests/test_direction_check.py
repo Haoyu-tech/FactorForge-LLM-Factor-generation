@@ -165,11 +165,18 @@ def test_registry_entries_are_complete():
     assert "https://doi.org/10.1016/j.jfineco.2018.08.002" not in urls
 
 
-def test_planner_sees_the_stored_fields(tmp_path, monkeypatch):
+def test_planner_sees_the_fields_of_the_mining_data(tmp_path, monkeypatch):
+    import pandas as pd
+
+    from quantaalpha.factors.coder.config import FACTOR_COSTEER_SETTINGS
     from quantaalpha.pipeline import planning
 
-    store = _store(tmp_path, {"a": ["close", "funding_rate"]})
-    monkeypatch.setenv("QLIB_DATA_DIR", str(store))
+    # A mined factor is computed from daily_pv.h5, so its columns are the usable fields.
+    index = pd.MultiIndex.from_product([pd.to_datetime(["2014-01-02"]), ["a"]], names=["datetime", "instrument"])
+    pd.DataFrame({"$close": [1.0], "$funding_rate": [0.0]}, index=index).to_hdf(tmp_path / "daily_pv.h5", key="data")
+    monkeypatch.setattr(FACTOR_COSTEER_SETTINGS, "data_folder_debug", str(tmp_path))
+    # The Qlib store holds a field the mining data lacks; the planner must not offer it.
+    monkeypatch.setenv("QLIB_DATA_DIR", str(_store(tmp_path / "store", {"a": ["close", "funding_rate", "oi"]})))
     seen = {}
 
     class Fake:
@@ -181,6 +188,7 @@ def test_planner_sees_the_stored_fields(tmp_path, monkeypatch):
     prompt_file = Path(planning.__file__).parent / "prompts" / "planning_prompts.yaml"
     assert planning.generate_parallel_directions("funding carry", 2, prompt_file) == ["a", "b"]
     assert "$funding_rate" in seen["prompt"] and "ONLY these daily fields" in seen["prompt"]
+    assert "$oi" not in seen["prompt"]
 
 
 @pytest.mark.parametrize("mode, has_fundamentals", [("crypto", False), ("us", True)])

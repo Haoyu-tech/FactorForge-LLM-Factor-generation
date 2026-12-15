@@ -81,48 +81,45 @@ class CrossoverOperator:
         })
         phase_name = phase_names.get(parent.phase.value, "Unknown")
         
-        factors_str = ""
-        if parent.factors:
-            for f in parent.factors[:3]:
-                name = f.get("name", "unknown")
-                expr = f.get("expression", "")[:80]
-                factors_str += f"  - {name}: {expr}\n"
-        else:
-            factors_str = "  N/A\n"
-        
-        metrics_str = ""
-        if parent.backtest_metrics:
-            for k, v in parent.backtest_metrics.items():
-                if v is not None:
-                    metrics_str += f"  - {k}: {v:.4f}\n"
-        if not metrics_str:
-            metrics_str = "  N/A\n"
-        
+        # Parents are passed whole: every factor, the full expression, the full
+        # hypothesis and the evaluator's full feedback. Truncating them hid most
+        # of what the fusion is supposed to build on.
+        factors_str = "".join(
+            f"  - {f.get('name', 'unknown')}: {f.get('expression', '')}\n"
+            for f in parent.factors
+        ) or "  N/A\n"
+
+        metrics_str = "".join(f"  - {k}: {v:.4f}\n" for k, v in parent.prompt_metrics().items())
+        if parent.is_archived():
+            metrics_str = f"  {parent.admission_text()}\n"
+        metrics_str = metrics_str or "  N/A\n"
+
+        hypothesis = parent.hypothesis or "N/A"
+        feedback = parent.prompt_feedback() or "N/A"
         template = self.prompts.get("parent_template", "")
         if template:
             return template.format(
                 idx=idx,
                 phase_name=phase_name,
                 direction_id=parent.direction_id,
-                hypothesis=parent.hypothesis[:300] if parent.hypothesis else "N/A",
+                hypothesis=hypothesis,
                 factors=factors_str,
                 metrics=metrics_str,
-                feedback=parent.feedback[:200] if parent.feedback else "N/A"
+                feedback=feedback,
             )
-        
-        # Default format
+
         return f"""### Parent {idx}: {phase_name}
 **Direction ID**: {parent.direction_id}
-**Hypothesis**: {parent.hypothesis[:300] if parent.hypothesis else 'N/A'}
+**Hypothesis**: {hypothesis}
 **Factors**:
 {factors_str}
 **Metrics**:
 {metrics_str}
 **Feedback**:
-{parent.feedback[:200] if parent.feedback else 'N/A'}
+{feedback}
 ---
 """
-    
+
     def generate_crossover(
         self,
         parents: list[StrategyTrajectory],
@@ -256,18 +253,17 @@ class CrossoverOperator:
         """
         crossover_result = self.generate_crossover(parents, use_detailed_prompt=True)
         
-        parent_summaries = []
-        for i, p in enumerate(parents):
-            summary = f"""**Parent {i+1}** (Direction {p.direction_id}, {p.phase.value}):
-- Hypothesis: {p.hypothesis[:200] if p.hypothesis else 'N/A'}...
-- Key Metric: RankIC={p.backtest_metrics.get('RankIC', 'N/A')}"""
-            parent_summaries.append(summary)
+        parent_summaries = [
+            f"**Parent {i+1}** (Direction {p.direction_id}, {p.phase.value}, round {p.round_idx}):\n"
+            f"{p.to_summary_text()}"
+            for i, p in enumerate(parents)
+        ]
         
         # Use template from prompts if available
         suffix_template = self.prompts.get("suffix_template")
         if suffix_template:
             return suffix_template.format(
-                parent_summaries=chr(10).join(parent_summaries),
+                parent_summaries=(chr(10) * 2).join(parent_summaries),
                 hybrid_hypothesis=crossover_result.get('hybrid_hypothesis', 'Combine parent advantages'),
                 fusion_logic=crossover_result.get('fusion_logic', ''),
                 innovation_points=crossover_result.get('innovation_points', '')
@@ -283,7 +279,7 @@ class CrossoverOperator:
 This is a crossover fusion exploration round that requires generating a hybrid strategy by combining multiple parent strategies.
 
 ### Parent Strategy Summaries
-{chr(10).join(parent_summaries)}
+{(chr(10) * 2).join(parent_summaries)}
 
 ### Fusion Direction Suggestions
 - **Hybrid Hypothesis Direction**: {crossover_result.get('hybrid_hypothesis', 'Combine parent advantages')}

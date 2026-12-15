@@ -70,11 +70,11 @@ def _fallback_directions(initial_direction: str, n: int) -> list[str]:
 
 
 def _stored_field_catalog() -> str:
-    """Describe the fields in the Qlib store this run reads (QLIB_DATA_DIR)."""
+    """Describe the fields a mined factor can be computed from (the mining data file)."""
     try:
-        from quantaalpha.research.data_feasibility import field_catalog_text, store_fields
+        from quantaalpha.factors.mining_fields import expression_fields_text, mining_fields
 
-        return field_catalog_text(store_fields(os.environ.get("QLIB_DATA_DIR")))
+        return expression_fields_text(mining_fields())
     except Exception as exc:
         logger.warning(f"Could not list stored fields for planning: {exc}")
         return ""

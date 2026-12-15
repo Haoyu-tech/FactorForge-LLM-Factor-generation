@@ -6,6 +6,8 @@ import logging
 import shutil
 from pathlib import Path
 
+from quantaalpha.backtest.benchmark_pin import COMPANION_SUFFIXES, METRICS_SUFFIX, pinned_stems
+
 logger = logging.getLogger(__name__)
 
 
@@ -34,25 +36,25 @@ def enforce_backtest_retention(
 ) -> dict:
     """Keep the newest completed result sets and MLflow signal runs.
 
-    Factor-value caches are deliberately excluded because they are reused by
-    later backtests and are expensive to rebuild.
+    Pinned runs (see ``benchmark_pin``) are never removed and do not count
+    toward ``keep``. Factor-value caches are deliberately excluded because they
+    are reused by later backtests and are expensive to rebuild.
     """
     output = Path(output_dir).resolve()
     removed_files = removed_runs = reclaimed = 0
 
+    pinned = pinned_stems(output)
     groups: dict[str, list[Path]] = {"standard": [], "kelly_jkp": []}
-    for path in output.glob("*_backtest_metrics.json"):
+    for path in output.glob(f"*{METRICS_SUFFIX}"):
+        if path.name[:-len(METRICS_SUFFIX)] in pinned:
+            continue
         group = "kelly_jkp" if path.name.startswith("kelly_jkp_") else "standard"
         groups[group].append(path)
     for metrics_files in groups.values():
         metrics_files.sort(key=lambda path: path.stat().st_mtime, reverse=True)
         for metrics in metrics_files[max(1, keep):]:
-            stem = metrics.name[:-len("_backtest_metrics.json")]
-            companions = [
-                metrics,
-                output / f"{stem}_predictions.parquet",
-                output / f"{stem}_cumulative_excess.csv",
-            ]
+            stem = metrics.name[:-len(METRICS_SUFFIX)]
+            companions = [metrics, *(output / f"{stem}{suffix}" for suffix in COMPANION_SUFFIXES)]
             for path in companions:
                 if path.exists():
                     reclaimed += _remove(path)

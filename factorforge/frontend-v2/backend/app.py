@@ -38,6 +38,9 @@ if str(PROJECT_ROOT) not in sys.path:
 DOTENV_PATH = PROJECT_ROOT / ".env"
 
 from quantaalpha.utils.file_cache import FileStatCache  # noqa: E402  (needs PROJECT_ROOT on sys.path)
+from quantaalpha.market.universes import (  # noqa: E402
+    MARKET_LABELS, MARKET_PATTERN, US_MARKET_LABELS, is_crsp_all, us_market, wrds_qlib_dir,
+)
 
 # ---------------------------------------------------------------------------
 # FastAPI app
@@ -75,7 +78,7 @@ class MiningStartRequest(BaseModel):
     )
     dataSource: str = Field("wrds", pattern="^(qlib|wrds|cn_duckdb|binance_futures)$")
     marketMode: str = Field("us", pattern="^(us|cn|crypto)$")
-    market: str = Field("sp500", pattern="^(sp500|csi300|csi500|sme_composite|binance_usdm)$")
+    market: str = Field("sp500", pattern=MARKET_PATTERN)
     excludeSt: bool = Field(True, description="Exclude ST stocks on each observation date")
     excludeNewStocks: bool = Field(True, description="Exclude newly listed stocks")
     excludeChiNext: bool = Field(False, description="Exclude ChiNext stocks")
@@ -94,7 +97,7 @@ class FactorDeleteRequest(BaseModel):
     factorIds: List[str] = Field(..., min_length=1, description="Factor IDs to delete")
     library: Optional[str] = Field(None, description="Factor library JSON filename")
     marketMode: Optional[str] = Field(None, pattern="^(us|cn|crypto)$")
-    market: Optional[str] = Field(None, pattern="^(sp500|csi300|csi500|sme_composite|binance_usdm)$")
+    market: Optional[str] = Field(None, pattern=MARKET_PATTERN)
 
 
 class FactorCorrelationRequest(BaseModel):
@@ -108,6 +111,8 @@ class FactorCorrelationRequest(BaseModel):
 class WrdsBuildRequest(BaseModel):
     startDate: str = Field("1925-12-31")
     endDate: str = Field("2025-12-31")
+    store: str = Field("sp500", pattern="^(sp500|crsp_all)$",
+                       description="sp500: historical S&P 500 store; crsp_all: all-market CRSP store")
 
 
 class ChinaBuildRequest(BaseModel):
@@ -165,6 +170,7 @@ class SystemConfigUpdate(BaseModel):
     WRDS_ROOT: Optional[str] = None
     IBES_ROOT: Optional[str] = None
     WRDS_QLIB_DATA_DIR: Optional[str] = None
+    WRDS_ALL_QLIB_DATA_DIR: Optional[str] = None
     MARKET_MODE: Optional[str] = None
     DEFAULT_MARKET: Optional[str] = None
     CN_DUCKDB_PATH: Optional[str] = None
@@ -213,6 +219,16 @@ class ApiResponse(BaseModel):
 
 tasks: Dict[str, Dict[str, Any]] = {}
 ws_connections: Dict[str, List[WebSocket]] = {}  # task_id -> list of WS
+
+
+def _is_mining_task(task: Dict[str, Any]) -> bool:
+    """A factor-mining run, as opposed to a backtest, data build or benchmark run.
+
+    Mining tasks are the ones started from a MiningStartRequest, so their
+    config carries a research direction; the frontend's taskSelection.ts uses
+    the same rule.
+    """
+    return task.get("type") != "backtest" and "direction" in (task.get("config") or {})
 
 
 # ========================== Utility Helpers ==========================
@@ -268,6 +284,8 @@ def _record_llm_usage(task: Dict[str, Any], line: str) -> bool:
         record = json.loads(line.split(_LLM_USAGE_MARKER, 1)[1].strip())
         prompt = int(record.get("prompt") or 0)
         completion = int(record.get("completion") or 0)
+        # A side model inside one call reports calls=0; older lines omit it.
+        calls = int(record.get("calls", 1))
     except (ValueError, TypeError, IndexError, AttributeError):
         return False
     cost = _coerce_cost(record.get("costUsd"))
@@ -276,7 +294,7 @@ def _record_llm_usage(task: Dict[str, Any], line: str) -> bool:
     usage["promptTokens"] += prompt
     usage["completionTokens"] += completion
     usage["totalTokens"] += prompt + completion
-    usage["calls"] += 1
+    usage["calls"] += calls
     if cost is not None:
         usage["costUsd"] = (usage.get("costUsd") or 0.0) + cost
 
@@ -298,7 +316,7 @@ def _record_llm_usage(task: Dict[str, Any], line: str) -> bool:
     row["promptTokens"] += prompt
     row["completionTokens"] += completion
     row["totalTokens"] += prompt + completion
-    row["calls"] += 1
+    row["calls"] += calls
     if cost is not None:
         row["costUsd"] = (row["costUsd"] or 0.0) + cost
     rows.sort(key=lambda r: r["totalTokens"], reverse=True)
@@ -450,14 +468,15 @@ def _apply_llm_backend_env(env: Dict[str, str], dotenv: Dict[str, str]) -> None:
         env["BACKEND"] = "quantaalpha.llm.rdagent_codex_backend.CodexCLIAPIBackend"
 
 
-def _qlib_dir_for_market(market_mode: str, data_source: Optional[str], dotenv: Dict[str, str]) -> Optional[str]:
+def _qlib_dir_for_market(market_mode: str, data_source: Optional[str], dotenv: Dict[str, str],
+                         market: Optional[str] = None) -> Optional[str]:
     """The Qlib store a mining run for this market reads, as _run_mining resolves it."""
     if market_mode == "crypto":
         return dotenv.get("CRYPTO_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "binance_usdm"))
     if market_mode == "cn":
         return dotenv.get("CN_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "cn_market"))
-    if (data_source or "wrds") == "wrds":
-        return dotenv.get("WRDS_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "wrds_sp500"))
+    if (data_source or "wrds") == "wrds" or is_crsp_all(market):
+        return wrds_qlib_dir(market, dotenv, PROJECT_ROOT)
     return dotenv.get("QLIB_DATA_DIR")
 
 
@@ -479,34 +498,113 @@ def _find_factor_jsons() -> List[str]:
 
 def _factor_library_scope(path: str | Path, raw: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     """Return the market ownership of a library; legacy files are US/S&P 500."""
-    metadata = (raw or {}).get("metadata", {}) if isinstance(raw, dict) else {}
-    market_mode = str(metadata.get("market_mode") or "").lower()
-    market = str(metadata.get("market") or "").lower()
-    filename = Path(path).name.lower()
-    if not market_mode:
-        if "all_factors_library_crypto_" in filename:
-            market_mode = "crypto"
-        else:
-            market_mode = "cn" if "all_factors_library_cn_" in filename else "us"
-    if not market:
-        if market_mode == "crypto":
-            market = "binance_usdm"
-        elif market_mode == "cn":
-            market = next(
-                (value for value in ("csi300", "csi500", "sme_composite")
-                 if f"all_factors_library_cn_{value}" in filename),
-                "csi300",
-            )
-        else:
-            market = "sp500"
-    labels = {
-        "sp500": "S&P 500",
-        "csi300": "沪深300",
-        "csi500": "中证500",
-        "sme_composite": "中小综指",
-        "binance_usdm": "Binance USDT 永续",
+    from quantaalpha.factors.signal_cache import library_market
+    market_mode, market = library_market(path, raw)
+    return {"marketMode": market_mode, "market": market, "label": MARKET_LABELS.get(market, market)}
+
+
+def _library_evaluation_env(
+    library_path: Path,
+    library_payload: Optional[Dict[str, Any]],
+    factor_info: Optional[Dict[str, Any]],
+    base_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Environment that evaluates a library's factor on its own market, store and windows."""
+    from quantaalpha.factors.signal_cache import library_market, library_store_env
+
+    evaluation_env = dict(base_env if base_env is not None else _load_dotenv_dict())
+    market_mode, _ = library_market(library_path, library_payload)
+    date_prefix = "CRYPTO" if market_mode == "crypto" else ("CN" if market_mode == "cn" else "US")
+    for stem in ("TRAIN", "VALID", "TEST"):
+        for boundary in ("START", "END"):
+            generic_key = f"{stem}_{boundary}_DATE"
+            specific_key = f"{date_prefix}_{generic_key}"
+            if evaluation_env.get(specific_key):
+                evaluation_env[generic_key] = evaluation_env[specific_key]
+    evaluation_env = library_store_env(library_path, library_payload, evaluation_env, PROJECT_ROOT)
+
+    metadata = (library_payload or {}).get("metadata", {})
+    factor_metadata = factor_info.get("metadata", {}) if isinstance(factor_info, dict) else {}
+    split_windows = factor_metadata.get("split_windows") or metadata.get("split_windows") or {}
+    key_map = {
+        "train": ("TRAIN_START_DATE", "TRAIN_END_DATE"),
+        "valid": ("VALID_START_DATE", "VALID_END_DATE"),
+        "test": ("TEST_START_DATE", "TEST_END_DATE"),
     }
-    return {"marketMode": market_mode, "market": market, "label": labels.get(market, market)}
+    for split_name, keys in key_map.items():
+        window = split_windows.get(split_name) if isinstance(split_windows, dict) else None
+        if isinstance(window, (list, tuple)) and len(window) == 2 and all(window):
+            evaluation_env[keys[0]], evaluation_env[keys[1]] = str(window[0]), str(window[1])
+    if metadata.get("evaluation_frequencies"):
+        evaluation_env["MINING_EVALUATION_FREQUENCIES"] = str(metadata["evaluation_frequencies"])
+    stored_filters = metadata.get("market_filters") or {}
+    for stored_key, env_key in (
+        ("exclude_st", "CN_EXCLUDE_ST"),
+        ("exclude_new_stocks", "CN_EXCLUDE_NEW_STOCKS"),
+        ("exclude_chinext", "CN_EXCLUDE_CHINEXT"),
+        ("exclude_star", "CN_EXCLUDE_STAR"),
+        ("exclude_bse", "CN_EXCLUDE_BSE"),
+        ("new_stock_min_trading_days", "CN_NEW_STOCK_MIN_TRADING_DAYS"),
+    ):
+        if stored_key in stored_filters:
+            evaluation_env[env_key] = str(stored_filters[stored_key])
+    return evaluation_env
+
+
+def _split_evaluation_env(
+    library_path: Path,
+    library_payload: Optional[Dict[str, Any]],
+    factor_info: Optional[Dict[str, Any]],
+) -> Dict[str, str]:
+    """The environment a split evaluation of this library's factor runs under."""
+    evaluation_env = _library_evaluation_env(library_path, library_payload, factor_info)
+
+    # Libraries created before split metadata was introduced can recover the
+    # exact settings from the still-known mining task that produced them.
+    filename = Path(library_path).name
+    for task in tasks.values():
+        config = task.get("config", {})
+        suffix = config.get("librarySuffix")
+        if not suffix or filename != f"all_factors_library_{suffix}.json":
+            continue
+        for camel, env_key in (
+            ("trainStartDate", "TRAIN_START_DATE"), ("trainEndDate", "TRAIN_END_DATE"),
+            ("validStartDate", "VALID_START_DATE"), ("validEndDate", "VALID_END_DATE"),
+            ("testStartDate", "TEST_START_DATE"), ("testEndDate", "TEST_END_DATE"),
+        ):
+            if config.get(camel):
+                evaluation_env[env_key] = str(config[camel])
+        evaluation_env["MINING_EVALUATION_FREQUENCIES"] = ",".join(
+            config.get("evaluationFrequencies") or ["day", "week", "month"]
+        )
+        for camel, env_key in (
+            ("excludeSt", "CN_EXCLUDE_ST"), ("excludeNewStocks", "CN_EXCLUDE_NEW_STOCKS"),
+            ("excludeChiNext", "CN_EXCLUDE_CHINEXT"), ("excludeStar", "CN_EXCLUDE_STAR"),
+            ("excludeBse", "CN_EXCLUDE_BSE"),
+        ):
+            if camel in config:
+                evaluation_env[env_key] = "true" if config[camel] else "false"
+        if config.get("newStockMinTradingDays") is not None:
+            evaluation_env["CN_NEW_STOCK_MIN_TRADING_DAYS"] = str(config["newStockMinTradingDays"])
+        break
+    return evaluation_env
+
+
+def _library_split_settings_key(library_path: str | Path, metadata: Dict[str, Any]) -> Optional[str]:
+    """Settings key a library's saved split results must carry to be shown.
+
+    Split dates are not part of the key, so one key serves every factor and
+    split in the library. Only the metadata is needed, so a cached library
+    summary can be checked without parsing the library again. None means the
+    key cannot be worked out (e.g. the store is not configured); results are
+    then shown as before rather than all hidden.
+    """
+    from quantaalpha.factors.split_evaluation import split_settings_key
+    try:
+        env = _split_evaluation_env(Path(library_path), {"metadata": metadata or {}}, None)
+        return split_settings_key({**os.environ, **env}, PROJECT_ROOT)
+    except Exception:
+        return None
 
 
 def _build_total_factor_library(
@@ -605,8 +703,19 @@ def _valid_factor_split_results(
     factor_info: Dict[str, Any],
     library_metadata: Dict[str, Any],
     market_mode: str,
+    *,
+    check_formula_revision: bool = True,
+    settings_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Hide stale cross-market caches whose dates do not match this library."""
+    """Hide cached evaluations that no longer match the library or formula.
+
+    With ``settings_key`` (see ``_library_split_settings_key``), also hide
+    results computed under other evaluation settings: another store build,
+    universe, cost, quantile, frequency or market filter.
+    """
+    from quantaalpha.factors.signal_cache import formula_revision
+
+    revision = formula_revision(factor_info.get("factor_expression", ""))
     expected = _factor_split_windows(factor_info, library_metadata, market_mode)
     benchmark_records = library_metadata.get("benchmark_curves", {}) \
         if isinstance(library_metadata, dict) else {}
@@ -616,6 +725,10 @@ def _valid_factor_split_results(
         if not isinstance(result, dict):
             continue
         if window and [str(result.get("startDate")), str(result.get("endDate"))] != [str(window[0]), str(window[1])]:
+            continue
+        if check_formula_revision and result.get("formulaRevision", "") != revision:
+            continue
+        if settings_key is not None and result.get("settingsKey") != settings_key:
             continue
         output = dict(result)
         benchmark = benchmark_records.get(split) if isinstance(benchmark_records, dict) else None
@@ -641,7 +754,10 @@ def _prune_stale_factor_split_caches() -> Dict[str, Any]:
             payload = _load_factor_library(str(path))
             scope = _factor_library_scope(path, payload)
             metadata = payload.get("metadata", {})
-            changed = False
+            # Test results saved inside a library by an older version move to the
+            # held-out store, out of the files mining reads.
+            from quantaalpha.factors import held_out_results
+            changed = held_out_results.move_out_of_library(payload, PROJECT_ROOT, path) > 0
             for factor in (payload.get("factors") or {}).values():
                 if not isinstance(factor, dict):
                     continue
@@ -649,7 +765,7 @@ def _prune_stale_factor_split_caches() -> Dict[str, Any]:
                 if not isinstance(stored, dict) or not stored:
                     continue
                 valid = _valid_factor_split_results(
-                    factor, metadata, scope["marketMode"]
+                    factor, metadata, scope["marketMode"], check_formula_revision=False
                 )
                 removed += len(stored) - len(valid)
                 if len(valid) != len(stored):
@@ -720,14 +836,22 @@ def _library_summary(path: str | Path) -> Dict[str, Any]:
     """{"scope", "metadata", "rows": [(identity, list entry)]} for one library.
 
     The value is shared between requests: read it, never mutate it.
+    Rows hide split results computed under other evaluation settings, so a
+    settings change (cost, store rebuild, ...) rebuilds the summary even though
+    the library file itself did not change.
     """
-    return _LIBRARY_SUMMARIES.get(path, _build_library_summary)
+    summary = _LIBRARY_SUMMARIES.get(path, _build_library_summary)
+    settings_key = _library_split_settings_key(path, summary["metadata"])
+    if summary.get("splitSettingsKey") == settings_key:
+        return summary
+    return _LIBRARY_SUMMARIES.get(path, _build_library_summary, extra=settings_key)
 
 
 def _build_library_summary(path: str) -> Dict[str, Any]:
     raw = _load_factor_library(path)
     scope = _factor_library_scope(path, raw)
     metadata = raw.get("metadata", {})
+    settings_key = _library_split_settings_key(path, metadata)
     name = Path(path).name
     rows = []
     for factor_id, factor_info in (raw.get("factors") or {}).items():
@@ -738,8 +862,10 @@ def _build_library_summary(path: str) -> Dict[str, Any]:
         canonical_id = str(factor_info.get("factor_id") or factor_id).strip()
         expression = str(factor_info.get("factor_expression") or "").strip()
         identity = ("id", canonical_id) if canonical_id else ("expression", expression)
-        rows.append((identity, _factor_list_entry(factor_id, factor_info, name, scope, metadata)))
-    return {"scope": scope, "metadata": metadata, "rows": rows}
+        rows.append((identity, _factor_list_entry(
+            factor_id, factor_info, name, scope, metadata, split_settings_key=settings_key,
+        )))
+    return {"scope": scope, "metadata": metadata, "rows": rows, "splitSettingsKey": settings_key}
 
 
 def _assess_quality(factor_info: Dict[str, Any]) -> Dict[str, Any]:
@@ -944,7 +1070,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
         elif req.marketMode == "cn" or req.dataSource == "cn_duckdb":
             market_mode, market = "cn", req.market
         else:
-            market_mode, market = "us", "sp500"
+            market_mode, market = "us", us_market(req.market)
         # Enforce unique, market-scoped library names. A custom suffix remains
         # visible but is always prefixed with e.g. cn_csi300 or us_sp500.
         requested_suffix = req.librarySuffix or experiment_id
@@ -1013,15 +1139,17 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
                 raise RuntimeError(f"A股股票池尚未构建：{market}")
             env["QLIB_DATA_DIR"] = cn_qlib
             env["QLIB_REGION"] = "cn"
-        elif req.dataSource == "wrds":
-            wrds_qlib = dotenv.get(
-                "WRDS_QLIB_DATA_DIR",
-                str(PROJECT_ROOT / "data" / "qlib" / "wrds_sp500"),
-            )
+        elif req.dataSource == "wrds" or is_crsp_all(market):
+            wrds_qlib = wrds_qlib_dir(market, dotenv, PROJECT_ROOT)
+            store_name = "CRSP all-market" if is_crsp_all(market) else "WRDS S&P 500"
             if not Path(wrds_qlib).joinpath("calendars", "day.txt").exists():
                 raise RuntimeError(
-                    "WRDS Qlib data has not been built yet. Configure WRDS_ROOT and build the WRDS S&P 500 dataset first."
+                    f"WRDS Qlib data not found at {wrds_qlib}. Build the {store_name} dataset first, "
+                    "or mount the disk image / drive that holds it."
                 )
+            if not Path(wrds_qlib).joinpath("instruments", f"{market}.txt").exists():
+                raise RuntimeError(f"{store_name} store at {wrds_qlib} has no universe file {market}.txt; rebuild it.")
+            env["DATA_SOURCE"] = "wrds"
             env["QLIB_DATA_DIR"] = wrds_qlib
             env["QLIB_REGION"] = "us"
 
@@ -1377,6 +1505,7 @@ async def _run_mining(task_id: str, req: MiningStartRequest):
                     cleanup_mining_artifacts,
                     PROJECT_ROOT,
                     **cleanup_paths,
+                    environment=locals().get("dotenv") or _load_dotenv_dict(),
                     stale_hours=float(locals().get("dotenv", {}).get("CACHE_RETENTION_HOURS", "24")),
                     log_cache_hours=float(locals().get("dotenv", {}).get("LOG_CACHE_RETENTION_HOURS", "6")),
                     orphan_factor_cache_hours=float(
@@ -1515,6 +1644,7 @@ class DirectionCheckRequest(BaseModel):
     direction: str = Field(..., min_length=1, max_length=4000)
     marketMode: str = "us"
     dataSource: Optional[str] = None
+    market: Optional[str] = None
 
 
 DIRECTION_CHECK_TIMEOUT_SECONDS = 300
@@ -1537,7 +1667,7 @@ async def check_research_direction(req: DirectionCheckRequest):
     env.update(dotenv)
     _apply_llm_backend_env(env, dotenv)
     env["MARKET_MODE"] = market_mode
-    qlib_dir = _qlib_dir_for_market(market_mode, req.dataSource, dotenv)
+    qlib_dir = _qlib_dir_for_market(market_mode, req.dataSource, dotenv, req.market)
 
     with tempfile.TemporaryDirectory(prefix="direction_check_") as tmp:
         direction_file = Path(tmp) / "direction.txt"
@@ -1640,6 +1770,18 @@ async def list_experiments():
     return ApiResponse(success=True, data={"runs": [_overlay_live_task(run) for run in runs]})
 
 
+@app.get("/api/v1/archive", response_model=ApiResponse)
+async def get_factor_archive(
+    marketMode: str = Query("us", pattern="^(us|cn|crypto)$"),
+    market: str = Query("sp500", pattern=MARKET_PATTERN),
+):
+    """The factor archive, trial count and current admission bar of a market and universe."""
+    from quantaalpha.utils.run_history import archive_report
+
+    reports = await asyncio.to_thread(archive_report, PROJECT_ROOT / "data", marketMode, market)
+    return ApiResponse(success=True, data={"marketMode": marketMode, "market": market, "scopes": reports})
+
+
 @app.get("/api/v1/experiments/{experiment_id}", response_model=ApiResponse)
 async def get_experiment(experiment_id: str):
     """One run's record, planned directions, round scores and top factors."""
@@ -1735,18 +1877,29 @@ async def list_tasks():
 
 # ---- Factor library endpoints ----
 
+def _admission_view(block: Any) -> Optional[Dict[str, Any]]:
+    from quantaalpha.backtest.admission import admission_view
+    return admission_view(block) if isinstance(block, dict) else None
+
+
 def _factor_list_entry(
     factor_id: str,
     factor_info: Dict[str, Any],
     source_library: str,
     scope: Dict[str, str],
     metadata: Dict[str, Any],
+    split_settings_key: Optional[str] = None,
 ) -> Dict[str, Any]:
     """One factor's row in the factor list, with quality and headline metrics."""
     bt = factor_info.get("backtest_results", {})
     factor_market_mode = factor_info.get("market_mode") or scope.get("marketMode", "us")
+    # Quality reads train/validation split results, so score only current ones.
+    split_results = _valid_factor_split_results(
+        factor_info, metadata, factor_market_mode, settings_key=split_settings_key,
+    )
     quality_assessment = _assess_quality({
         **factor_info,
+        "split_results": split_results,
         "market_mode": factor_market_mode,
     })
     q = quality_assessment["quality"]
@@ -1777,11 +1930,13 @@ def _factor_list_entry(
         "factorDescription": factor_info.get("factor_description", ""),
         "factorFormulation": factor_info.get("factor_formulation", ""),
         "llmExplanation": factor_info.get("llm_explanation", {}),
+        # Admission-test result recorded at mining time; None for older factors.
+        "admission": _admission_view(factor_info.get("admission")),
         "quality": q,
         "qualityScore": quality_assessment["score"],
         "qualityAssessment": quality_assessment,
         "backtestResults": bt,
-        "splitResults": _valid_factor_split_results(factor_info, metadata, factor_market_mode),
+        "splitResults": split_results,
         # Extract key metrics
         "ic": ic,
         "icir": icir,
@@ -1815,7 +1970,7 @@ def get_factors(
     offset: int = Query(0, ge=0),
     library: Optional[str] = Query(None, description="Specific library file name"),
     marketMode: str = Query("us", pattern="^(us|cn|crypto)$"),
-    market: str = Query("sp500", pattern="^(sp500|csi300|csi500|sme_composite|binance_usdm)$"),
+    market: str = Query("sp500", pattern=MARKET_PATTERN),
 ):
     """Get factors from the factor library JSON.
 
@@ -1958,6 +2113,7 @@ def _correlation_factor_records(library: Optional[str], factor_ids: List[str]) -
             if factor_id in requested_set and factor_id not in found:
                 record = dict(info)
                 record["factor_id"] = factor_id
+                record["_library_path"] = str(path)
                 found[factor_id] = record
                 used = True
         if used:
@@ -1981,14 +2137,32 @@ async def factor_correlation(req: FactorCorrelationRequest):
     # Correlation should not silently exclude formula-backed factors merely
     # because their old workspace/cache was cleaned. Rebuild missing values
     # from the stored expression and persist the stable cache for reuse.
+    # Each factor is read and rebuilt on its own library's market and store.
+    from quantaalpha.factors.signal_cache import (
+        cache_scope, h5_is_current, signal_cache_path, store_and_market,
+    )
     factor_cache_dir = PROJECT_ROOT / "data" / "results" / "factor_cache"
     missing_records = []
+    evaluation_envs: Dict[str, Dict[str, str]] = {}
     for record in records:
+        library_path = Path(record.pop("_library_path"))
+        env = _library_evaluation_env(library_path, _load_factor_library(str(library_path)), record, dotenv)
+        evaluation_envs[record["factor_id"]] = env
+        store, market = store_and_market(env)
+        record["store_dir"] = store
         expression = str(record.get("factor_expression") or "").strip()
-        stable = factor_cache_dir / f"{hashlib.md5(expression.encode()).hexdigest()}.pkl" if expression else None
-        h5_raw = (record.get("cache_location") or {}).get("result_h5_path")
-        h5_path = Path(h5_raw) if h5_raw else None
-        if not ((stable and stable.exists()) or (h5_path and h5_path.exists())):
+        try:
+            scope = cache_scope(store, market, PROJECT_ROOT)
+        except ValueError as exc:
+            record["cache_recompute_error"] = str(exc)
+            continue
+        stable = signal_cache_path(factor_cache_dir, scope, expression) if expression else None
+        record["signal_cache_path"] = str(stable) if stable else None
+        location = record.get("cache_location") or {}
+        if not ((stable and stable.exists()) or h5_is_current(
+            location.get("result_h5_path"), store, PROJECT_ROOT, expression=expression,
+            cached_revision=location.get("formula_revision", ""),
+        )):
             missing_records.append(record)
     recomputed_names = []
     if missing_records:
@@ -1999,7 +2173,7 @@ async def factor_correlation(req: FactorCorrelationRequest):
                     ensure_factor_signal_cache,
                     record,
                     PROJECT_ROOT,
-                    dotenv,
+                    evaluation_envs[record["factor_id"]],
                 )
                 recomputed_names.append(str(record.get("factor_name") or record.get("factor_id") or "factor"))
             except Exception as exc:
@@ -2008,11 +2182,13 @@ async def factor_correlation(req: FactorCorrelationRequest):
     signature = {
         "factor_ids": [record["factor_id"] for record in records],
         "expressions": [record.get("factor_expression", "") for record in records],
+        # The scoped cache paths name each store's build, so a rebuild invalidates.
+        "signal_caches": [record.get("signal_cache_path") for record in records],
         "libraries": [(str(path), path.stat().st_mtime_ns) for path in library_paths],
         "method": req.method,
         "start": start_date,
         "end": end_date,
-        "version": 1,
+        "version": 2,
     }
     cache_key = hashlib.sha256(
         json.dumps(signature, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -2032,7 +2208,6 @@ async def factor_correlation(req: FactorCorrelationRequest):
             start_date,
             end_date,
             req.method,
-            PROJECT_ROOT / "data" / "results" / "factor_cache",
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2068,7 +2243,7 @@ async def get_cache_status(
 
     # Import from core library
     from quantaalpha.factors.library import FactorLibraryManager
-    result = FactorLibraryManager.check_cache_status(lib_path)
+    result = FactorLibraryManager.check_cache_status(lib_path, environment=_load_dotenv_dict())
     return ApiResponse(success=True, data=result)
 
 
@@ -2093,7 +2268,7 @@ async def warm_cache(
         raise HTTPException(status_code=404, detail=f"Factor library not found: {library}")
 
     from quantaalpha.factors.library import FactorLibraryManager
-    result = FactorLibraryManager.warm_cache_from_json(lib_path)
+    result = FactorLibraryManager.warm_cache_from_json(lib_path, environment=_load_dotenv_dict())
     # Build a clear message
     parts = []
     if result['synced']:
@@ -2192,8 +2367,10 @@ async def get_factor_split_evaluation(
     force: bool = Query(False),
 ):
     """Calculate one split lazily; held-out test is unavailable while mining runs."""
+    # Only a mining run can carry test results into LLM feedback or evolution
+    # selection; a backtest, data build or benchmark run leaves the test open.
     if split == "test" and any(
-        task.get("status") in {"pending", "running"}
+        _is_mining_task(task) and task.get("status") in {"pending", "running"}
         for task in tasks.values()
     ):
         raise HTTPException(
@@ -2221,102 +2398,28 @@ async def get_factor_split_evaluation(
     if library_path is None:
         raise HTTPException(status_code=404, detail="Factor not found")
 
-    evaluation_env = _load_dotenv_dict()
-    scope = _factor_library_scope(library_path, library_payload)
-    evaluation_env["MARKET_MODE"] = scope["marketMode"]
-    evaluation_env["QLIB_MARKET"] = scope["market"]
-    date_prefix = "CRYPTO" if scope["marketMode"] == "crypto" else ("CN" if scope["marketMode"] == "cn" else "US")
-    for stem in ("TRAIN", "VALID", "TEST"):
-        for boundary in ("START", "END"):
-            generic_key = f"{stem}_{boundary}_DATE"
-            specific_key = f"{date_prefix}_{generic_key}"
-            if evaluation_env.get(specific_key):
-                evaluation_env[generic_key] = evaluation_env[specific_key]
-    if scope["marketMode"] == "crypto":
-        evaluation_env["QLIB_REGION"] = "us"
-        evaluation_env["DATA_SOURCE"] = "binance_futures"
-        evaluation_env["QLIB_DATA_DIR"] = evaluation_env.get(
-            "CRYPTO_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "binance_usdm")
-        )
-    elif scope["marketMode"] == "cn":
-        evaluation_env["QLIB_REGION"] = "cn"
-        evaluation_env["QLIB_DATA_DIR"] = evaluation_env.get(
-            "CN_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "cn_market")
-        )
-    else:
-        evaluation_env["QLIB_REGION"] = "us"
-        evaluation_env["QLIB_DATA_DIR"] = evaluation_env.get(
-            "WRDS_QLIB_DATA_DIR", evaluation_env.get("QLIB_DATA_DIR", "")
-        )
+    evaluation_env = _split_evaluation_env(library_path, library_payload, factor_info)
 
-    metadata = (library_payload or {}).get("metadata", {})
-    factor_metadata = factor_info.get("metadata", {}) if isinstance(factor_info, dict) else {}
-    split_windows = factor_metadata.get("split_windows") or metadata.get("split_windows") or {}
-    key_map = {
-        "train": ("TRAIN_START_DATE", "TRAIN_END_DATE"),
-        "valid": ("VALID_START_DATE", "VALID_END_DATE"),
-        "test": ("TEST_START_DATE", "TEST_END_DATE"),
-    }
-    for split_name, keys in key_map.items():
-        window = split_windows.get(split_name) if isinstance(split_windows, dict) else None
-        if isinstance(window, (list, tuple)) and len(window) == 2 and all(window):
-            evaluation_env[keys[0]], evaluation_env[keys[1]] = str(window[0]), str(window[1])
-    if metadata.get("evaluation_frequencies"):
-        evaluation_env["MINING_EVALUATION_FREQUENCIES"] = str(metadata["evaluation_frequencies"])
-    stored_filters = metadata.get("market_filters") or {}
-    for stored_key, env_key in (
-        ("exclude_st", "CN_EXCLUDE_ST"),
-        ("exclude_new_stocks", "CN_EXCLUDE_NEW_STOCKS"),
-        ("exclude_chinext", "CN_EXCLUDE_CHINEXT"),
-        ("exclude_star", "CN_EXCLUDE_STAR"),
-        ("exclude_bse", "CN_EXCLUDE_BSE"),
-        ("new_stock_min_trading_days", "CN_NEW_STOCK_MIN_TRADING_DAYS"),
-    ):
-        if stored_key in stored_filters:
-            evaluation_env[env_key] = str(stored_filters[stored_key])
-
-    # Libraries created before split metadata was introduced can recover the
-    # exact settings from the still-known mining task that produced them.
-    filename = library_path.name
-    for task in tasks.values():
-        config = task.get("config", {})
-        suffix = config.get("librarySuffix")
-        if not suffix or filename != f"all_factors_library_{suffix}.json":
-            continue
-        for camel, env_key in (
-            ("trainStartDate", "TRAIN_START_DATE"), ("trainEndDate", "TRAIN_END_DATE"),
-            ("validStartDate", "VALID_START_DATE"), ("validEndDate", "VALID_END_DATE"),
-            ("testStartDate", "TEST_START_DATE"), ("testEndDate", "TEST_END_DATE"),
-        ):
-            if config.get(camel):
-                evaluation_env[env_key] = str(config[camel])
-        evaluation_env["MINING_EVALUATION_FREQUENCIES"] = ",".join(
-            config.get("evaluationFrequencies") or ["day", "week", "month"]
-        )
-        for camel, env_key in (
-            ("excludeSt", "CN_EXCLUDE_ST"), ("excludeNewStocks", "CN_EXCLUDE_NEW_STOCKS"),
-            ("excludeChiNext", "CN_EXCLUDE_CHINEXT"), ("excludeStar", "CN_EXCLUDE_STAR"),
-            ("excludeBse", "CN_EXCLUDE_BSE"),
-        ):
-            if camel in config:
-                evaluation_env[env_key] = "true" if config[camel] else "false"
-        if config.get("newStockMinTradingDays") is not None:
-            evaluation_env["CN_NEW_STOCK_MIN_TRADING_DAYS"] = str(config["newStockMinTradingDays"])
-        break
-
-    from quantaalpha.factors.split_evaluation import evaluate_factor_split
+    from quantaalpha.factors import held_out_results
+    from quantaalpha.factors.split_evaluation import (
+        evaluate_factor_split, split_result_is_current, split_settings_key,
+    )
     try:
-        cached_result = (factor_info.get("split_results") or {}).get(split) if isinstance(factor_info, dict) else None
+        if split == "test":
+            cached_result = held_out_results.read(PROJECT_ROOT, library_path, factor_id)
+        else:
+            cached_result = (factor_info.get("split_results") or {}).get(split) if isinstance(factor_info, dict) else None
         start_key, end_key = {
             "train": ("TRAIN_START_DATE", "TRAIN_END_DATE"),
             "valid": ("VALID_START_DATE", "VALID_END_DATE"),
             "test": ("TEST_START_DATE", "TEST_END_DATE"),
         }[split]
-        cached_before = bool(
-            not force
-            and isinstance(cached_result, dict)
-            and str(cached_result.get("startDate")) == str(evaluation_env.get(start_key))
-            and str(cached_result.get("endDate")) == str(evaluation_env.get(end_key))
+        cached_before = not force and split_result_is_current(
+            cached_result,
+            expression=factor_info.get("factor_expression", ""),
+            start=evaluation_env.get(start_key),
+            end=evaluation_env.get(end_key),
+            settings_key=split_settings_key({**os.environ, **evaluation_env}, PROJECT_ROOT),
         )
         result = await asyncio.to_thread(
             evaluate_factor_split,
@@ -2327,6 +2430,10 @@ async def get_factor_split_evaluation(
             force=force,
             environment=evaluation_env,
         )
+        if split == "test":
+            # Count every look at the held-out period.
+            held_out_results.log_access(PROJECT_ROOT, library_path.name, factor_id,
+                                        cache_hit=cached_before, forced=force)
         return ApiResponse(success=True, data={
             "evaluation": result,
             "cacheHit": cached_before,
@@ -2361,11 +2468,13 @@ def get_factor_detail(
                     info,
                     raw.get("metadata", {}),
                     scope["marketMode"],
+                    settings_key=_library_split_settings_key(lib_path, raw.get("metadata", {})),
                 )
                 assessment = _assess_quality(info)
                 info["quality"] = assessment["quality"]
                 info["qualityScore"] = assessment["score"]
                 info["qualityAssessment"] = assessment
+                info["admissionSummary"] = _admission_view(info.get("admission"))
                 return ApiResponse(success=True, data={"factor": info})
         except Exception:
             continue
@@ -2510,6 +2619,63 @@ async def latest_backtest():
     return ApiResponse(success=True, data={"task": restored})
 
 
+def _backtest_output_dir() -> Path:
+    """The folder every backtest writes its result files into (configs/backtest.yaml)."""
+    try:
+        config = yaml.safe_load((PROJECT_ROOT / "configs" / "backtest.yaml").read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        config = {}
+    folder = Path((config.get("experiment") or {}).get("output_dir", "data/results/backtest_v2_results"))
+    return folder if folder.is_absolute() else PROJECT_ROOT / folder
+
+
+class BenchmarkPinRequest(BaseModel):
+    stem: str = Field(..., min_length=1, max_length=200)
+
+
+@app.get("/api/v1/backtest/runs", response_model=ApiResponse)
+async def list_backtest_runs():
+    """Saved Kelly runs, the pinned benchmark, and which runs can be compared with it."""
+    from quantaalpha.backtest import run_comparison
+
+    data = await asyncio.to_thread(run_comparison.list_runs, _backtest_output_dir())
+    return ApiResponse(success=True, data=data)
+
+
+@app.put("/api/v1/backtest/benchmark", response_model=ApiResponse)
+async def pin_backtest_benchmark(req: BenchmarkPinRequest):
+    """Pin a saved Kelly-only run as the benchmark; retention then keeps it."""
+    from quantaalpha.backtest.benchmark_pin import pin_benchmark
+
+    try:
+        entry = pin_benchmark(_backtest_output_dir(), req.stem)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+    return ApiResponse(success=True, data={"benchmark": entry})
+
+
+@app.get("/api/v1/backtest/compare", response_model=ApiResponse)
+async def compare_backtest_runs(
+    runs: str = Query(..., description="Comma-separated run stems"),
+    benchmark: Optional[str] = None,
+):
+    """Each run against the benchmark, month by month. Test-period results, opened by hand."""
+    from quantaalpha.backtest import run_comparison
+
+    stems = [stem.strip() for stem in runs.split(",") if stem.strip()]
+    if not stems:
+        raise HTTPException(status_code=400, detail="Name at least one run to compare")
+    try:
+        data = await asyncio.to_thread(run_comparison.compare_runs, _backtest_output_dir(), stems, benchmark)
+    except run_comparison.NoBenchmarkError as error:
+        raise HTTPException(status_code=409, detail=str(error))
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error))
+    return ApiResponse(success=True, data=data)
+
+
 @app.get("/api/v1/backtest/{task_id}", response_model=ApiResponse)
 async def get_backtest_status(task_id: str):
     """Get backtest task status and results."""
@@ -2582,7 +2748,7 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
         if req.portfolioOptimization and (market_mode != "us" or req.portfolioMode != "long_short"):
             raise ValueError("MAXSER-PR portfolio optimization currently requires US Long-Short mode")
         uses_kelly = req.factorSource in ("kelly_jkp", "kelly_llm")
-        if uses_kelly and market_mode != "us":
+        if uses_kelly and (market_mode != "us" or us_market(market) != "sp500"):
             raise ValueError("WRDS Kelly 153 only supports the US S&P 500 market")
         if market_mode == "crypto":
             source = "binance_futures"
@@ -2612,8 +2778,16 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
             exchange = effective_config["backtest"]["backtest"].setdefault("exchange_kwargs", {})
             exchange.update({"limit_threshold": 0.1, "trade_unit": 100})
         else:
-            provider = dotenv.get("WRDS_QLIB_DATA_DIR") if source == "wrds" else dotenv.get("QLIB_DATA_DIR")
-            effective_config.setdefault("data", {}).update({"region": "us", "market": "sp500"})
+            market = us_market(market)
+            if is_crsp_all(market):
+                source = "wrds"
+            provider = wrds_qlib_dir(market, dotenv, PROJECT_ROOT) if source == "wrds" else dotenv.get("QLIB_DATA_DIR")
+            if is_crsp_all(market) and not Path(provider, "instruments", f"{market}.txt").exists():
+                raise ValueError(
+                    f"CRSP all-market store not found at {provider} (no instruments/{market}.txt). "
+                    "Build it first, or mount the disk image / drive that holds it."
+                )
+            effective_config.setdefault("data", {}).update({"region": "us", "market": market})
             # Skip one session (trade at the close of t+1), like CN/crypto.
             effective_config.setdefault("dataset", {})["label"] = "Ref($ret_total, -2)"
         if provider:
@@ -2624,6 +2798,11 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
             # generic .env value (e.g. cn_data) silently overrides WRDS.
             env["QLIB_DATA_DIR"] = provider
             env["QLIB_PROVIDER_URI"] = provider
+        # The runner's market profile (industry fields, eligibility) reads
+        # MARKET_MODE/QLIB_MARKET. Without them a US backtest fell back to
+        # sp500 and asked the CRSP store for instruments/sp500.txt.
+        env["MARKET_MODE"] = market_mode
+        env["QLIB_MARKET"] = market
         date_prefix = "CRYPTO" if market_mode == "crypto" else ("CN" if market_mode == "cn" else "US")
 
         def market_date(key: str) -> Optional[str]:
@@ -2760,6 +2939,7 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
                     .get("long_short", {})
                     .get("transaction_cost", 0.0005)
                 ),
+                "--run-id", task_id,
             ]
             if req.factorSource == "kelly_llm":
                 # The LLM formulas are evaluated on the daily WRDS Qlib data
@@ -2784,6 +2964,7 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
                 "--model", selected_model,
                 "--retrain-months", str(retrain_months),
                 "--min-train-years", str(min_train_years),
+                "--run-id", task_id,
                 "-v",
             ]
             if req.portfolioOptimization:
@@ -2937,8 +3118,25 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
                     pass
 
 
+def _find_run_metrics_file(output_dir: Path, run_id: str) -> Optional[Path]:
+    """The metrics file in ``output_dir`` that the run ``run_id`` wrote, if any.
+
+    Every backtest writes into the same folder, so the newest file there can
+    belong to another run. Each run records its id inside its own file.
+    """
+    for path in sorted(output_dir.glob("*_backtest_metrics.json"),
+                       key=lambda item: item.stat().st_mtime, reverse=True):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                if json.load(handle).get("run_id") == run_id:
+                    return path
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
 def _load_backtest_results(task: Dict[str, Any]):
-    """Try to load backtest result metrics from the output directory."""
+    """Load the metrics this task's backtest wrote into the output directory."""
     try:
         config_path = task.get("config", {}).get("configPath") or str(
             PROJECT_ROOT / "configs" / "backtest.yaml"
@@ -2952,13 +3150,10 @@ def _load_backtest_results(task: Dict[str, Any]):
         output_dir = Path(output_dir_raw)
         if not output_dir.is_absolute():
             output_dir = PROJECT_ROOT / output_dir
-        output_dir_str = str(output_dir)
-
-        # Look for most recent metrics JSON
-        metrics_files = sorted(
-            glob.glob(os.path.join(output_dir_str, "*_backtest_metrics.json")),
-            key=os.path.getmtime, reverse=True,
-        )
+        metrics_path = _find_run_metrics_file(output_dir, str(task.get("taskId")))
+        if metrics_path is None:
+            print(f"No backtest metrics file for run {task.get('taskId')} in {output_dir}")
+        metrics_files = [str(metrics_path)] if metrics_path is not None else []
         if metrics_files:
             with open(metrics_files[0], "r") as f:
                 metrics_data = json.load(f)
@@ -3003,13 +3198,20 @@ async def get_wrds_status():
         from quantaalpha.data.ibes_adapter import default_ibes_root, inspect_ibes
         ibes_root = default_ibes_root(wrds_root, dotenv.get("IBES_ROOT"))
         catalog["ibes"] = await asyncio.to_thread(inspect_ibes, ibes_root)
-        qlib_dir = Path(dotenv.get("WRDS_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "wrds_sp500")))
-        catalog["qlib"] = {
-            "path": str(qlib_dir),
-            "built": (qlib_dir / "calendars" / "day.txt").exists(),
-            "manifest": json.loads((qlib_dir / "wrds_manifest.json").read_text())
-                if (qlib_dir / "wrds_manifest.json").exists() else None,
-        }
+        def store_status(qlib_dir: Path, universes: List[str]) -> Dict[str, Any]:
+            manifest_path = qlib_dir / "wrds_manifest.json"
+            return {
+                "path": str(qlib_dir),
+                "built": (qlib_dir / "calendars" / "day.txt").exists(),
+                "universes": {name: (qlib_dir / "instruments" / f"{name}.txt").exists() for name in universes},
+                "manifest": json.loads(manifest_path.read_text()) if manifest_path.exists() else None,
+            }
+
+        catalog["qlib"] = store_status(Path(wrds_qlib_dir("sp500", dotenv, PROJECT_ROOT)), ["sp500"])
+        catalog["crspAll"] = store_status(
+            Path(wrds_qlib_dir("crsp_all", dotenv, PROJECT_ROOT)),
+            ["crsp_all", "crsp_all_p5", "crsp_top3000"],
+        )
         return ApiResponse(success=True, data=catalog)
     except Exception as error:
         return ApiResponse(success=False, error=str(error))
@@ -3017,18 +3219,32 @@ async def get_wrds_status():
 
 async def _run_wrds_build(task_id: str, request: WrdsBuildRequest):
     from quantaalpha.data.wrds_adapter import build_sp500_qlib
+    from quantaalpha.data.crsp_universe import build_crsp_all_qlib
     task = tasks[task_id]
     try:
         dotenv = _load_dotenv_dict()
         wrds_root = dotenv.get("WRDS_ROOT", "/mnt/d/桌面文件/US stock research/wrds")
-        output = dotenv.get("WRDS_QLIB_DATA_DIR", str(PROJECT_ROOT / "data" / "qlib" / "wrds_sp500"))
+        output = wrds_qlib_dir(request.store, dotenv, PROJECT_ROOT)
         from quantaalpha.data.ibes_adapter import default_ibes_root
         ibes_root = default_ibes_root(wrds_root, dotenv.get("IBES_ROOT"))
-        task["progress"]["message"] = "正在从 WRDS 流式构建历史 S&P 500 Qlib 数据..."
-        metadata = await asyncio.to_thread(
-            build_sp500_qlib, wrds_root, output, PROJECT_ROOT,
-            request.startDate, request.endDate, ibes_root=ibes_root,
-        )
+        if request.store == "crsp_all":
+            task["progress"]["message"] = "正在从 CRSP Daily Stock File 构建全市场 Qlib 数据（crsp_all / 价格≥$5 / 市值前3000）..."
+
+            def report(message: str) -> None:
+                task["progress"]["message"] = message
+                task["updatedAt"] = _now()
+
+            metadata = await asyncio.to_thread(
+                build_crsp_all_qlib, wrds_root, output, PROJECT_ROOT,
+                request.startDate, request.endDate, ibes_root=ibes_root, progress=report,
+                work_dir=dotenv.get("WRDS_BUILD_WORK_DIR") or None,
+            )
+        else:
+            task["progress"]["message"] = "正在从 WRDS 流式构建历史 S&P 500 Qlib 数据..."
+            metadata = await asyncio.to_thread(
+                build_sp500_qlib, wrds_root, output, PROJECT_ROOT,
+                request.startDate, request.endDate, ibes_root=ibes_root,
+            )
         task["status"] = "completed"
         task["progress"].update({"progress": 100, "phase": "completed", "message": "WRDS Qlib 数据构建完成"})
         task["result"] = metadata
@@ -3251,6 +3467,8 @@ async def _run_benchmark_models(task_id: str, req: BenchmarkRunRequest, market: 
     task = tasks[task_id]
     try:
         cmd = [sys.executable, "-m", "quantaalpha.backtest.dl_baselines", "--models", *req.models, "--market", market]
+        if market in US_MARKET_LABELS:
+            cmd += ["--provider", wrds_qlib_dir(market, _load_dotenv_dict(), PROJECT_ROOT)]
         env = os.environ.copy()
         env.update({k: v for k, v in _load_dotenv_dict().items() if k not in env})
         proc = await asyncio.create_subprocess_exec(

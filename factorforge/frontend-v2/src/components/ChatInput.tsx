@@ -83,6 +83,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({ onSubmit, onStop, isRunnin
         direction,
         marketMode: selection.marketMode,
         dataSource: selection.dataSource,
+        market: selection.market,
       });
       if (!resp.success || !resp.data) throw new Error(resp.error || 'Check failed');
       const result = resp.data;

@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { Settings, Save, RotateCcw, Eye, EyeOff, Check, X, AlertCircle, Loader2, Database, Sliders, Box, Cpu, Compass, Shuffle } from 'lucide-react';
 import { getSystemConfig, updateSystemConfig, healthCheck, getWrdsStatus, startWrdsBuild, getWrdsBuild, getChinaStatus, startChinaBuild, getChinaBuild, getCryptoStatus, startCryptoBuild, getCryptoBuild } from '@/services/api';
+import { CRSP_FILTER_MARKET, crspFilterOf, isCrspMarket, type CrspFilter, type MarketId } from '@/utils/markets';
 import { REFERENCE_MINING_DIRECTIONS, getDirectionLabel, type MiningDirectionItem } from '@/utils/miningDirections';
 
 interface SampleDateRange {
@@ -59,13 +60,15 @@ interface SystemConfig {
   /** Folder of IBES parquet tables; empty means WRDS_ROOT/IBES when it exists. */
   ibesRoot: string;
   wrdsQlibPath: string;
+  /** All-market CRSP store (crsp_all / crsp_all_p5 / crsp_top3000); empty means the backend default. */
+  wrdsAllQlibPath: string;
   cryptoQlibPath: string;
   cryptoMaxSymbols: number;
   cryptoMinListingDays: number;
   // Parameters
   defaultNumDirections: number;
   defaultMaxRounds: number;
-  defaultMarket: 'csi300' | 'csi500' | 'sme_composite' | 'sp500' | 'binance_usdm';
+  defaultMarket: MarketId;
   evaluationFrequencies: Array<'day' | 'week' | 'month'>;
   trainStartDate: string;
   trainEndDate: string;
@@ -115,6 +118,7 @@ const DEFAULT_CONFIG: SystemConfig = {
   wrdsRoot: '/mnt/d/桌面文件/US stock research/wrds',
   ibesRoot: '',
   wrdsQlibPath: '/home/alpha/projects/QuantaAlpha/data/qlib/wrds_sp500',
+  wrdsAllQlibPath: '',
   cryptoQlibPath: '/home/alpha/projects/QuantaAlpha/data/qlib/binance_usdm',
   cryptoMaxSymbols: 100,
   cryptoMinListingDays: 90,
@@ -150,6 +154,7 @@ export const SettingsPage: React.FC = () => {
   const [wrdsStatus, setWrdsStatus] = useState<any>(null);
   const [checkingWrds, setCheckingWrds] = useState(false);
   const [buildingWrds, setBuildingWrds] = useState(false);
+  const [buildingCrsp, setBuildingCrsp] = useState(false);
   const [chinaStatus, setChinaStatus] = useState<any>(null);
   const [checkingChina, setCheckingChina] = useState(false);
   const [buildingChina, setBuildingChina] = useState(false);
@@ -296,6 +301,7 @@ export const SettingsPage: React.FC = () => {
           wrdsRoot: env.WRDS_ROOT || DEFAULT_CONFIG.wrdsRoot,
           ibesRoot: env.IBES_ROOT || DEFAULT_CONFIG.ibesRoot,
           wrdsQlibPath: env.WRDS_QLIB_DATA_DIR || DEFAULT_CONFIG.wrdsQlibPath,
+          wrdsAllQlibPath: env.WRDS_ALL_QLIB_DATA_DIR || DEFAULT_CONFIG.wrdsAllQlibPath,
           cryptoQlibPath: env.CRYPTO_QLIB_DATA_DIR || DEFAULT_CONFIG.cryptoQlibPath,
           cryptoMaxSymbols: Number(env.CRYPTO_MAX_SYMBOLS || 100),
           cryptoMinListingDays: Number(env.CRYPTO_MIN_LISTING_DAYS || 90),
@@ -417,6 +423,7 @@ export const SettingsPage: React.FC = () => {
       update.WRDS_ROOT = config.wrdsRoot;
       update.IBES_ROOT = config.ibesRoot;
       update.WRDS_QLIB_DATA_DIR = config.wrdsQlibPath;
+      if (config.wrdsAllQlibPath) update.WRDS_ALL_QLIB_DATA_DIR = config.wrdsAllQlibPath;
       update.CRYPTO_QLIB_DATA_DIR = config.cryptoQlibPath;
       update.CRYPTO_MAX_SYMBOLS = String(config.cryptoMaxSymbols);
       update.CRYPTO_MIN_LISTING_DAYS = String(config.cryptoMinListingDays);
@@ -472,13 +479,15 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handleBuildWrds = async () => {
-    setBuildingWrds(true);
+  const handleBuildWrds = async (store: 'sp500' | 'crsp_all' = 'sp500') => {
+    const setBuilding = store === 'crsp_all' ? setBuildingCrsp : setBuildingWrds;
+    setBuilding(true);
     setError(null);
     try {
       const response = await startWrdsBuild(
         config.marketDateRanges.us.trainStartDate,
         config.marketDateRanges.us.testEndDate,
+        store,
       );
       const taskId = response.data?.taskId;
       if (!taskId) throw new Error(response.error || '无法启动 WRDS 构建');
@@ -493,7 +502,7 @@ export const SettingsPage: React.FC = () => {
     } catch (err: any) {
       setError(err?.message || 'WRDS 构建失败');
     } finally {
-      setBuildingWrds(false);
+      setBuilding(false);
     }
   };
 
@@ -867,7 +876,7 @@ export const SettingsPage: React.FC = () => {
                   <button type="button" onClick={() => handleMarketModeChange('us')}
                     className={`rounded-xl border p-4 text-left ${config.marketMode === 'us' ? 'border-primary bg-primary/10' : 'border-border'}`}>
                     <div className="font-semibold">🇺🇸 {language === 'en' ? 'US stocks' : '美股模式'}</div>
-                    <div className="text-xs text-muted-foreground mt-1">S&amp;P 500 · GICS · WRDS FF3/FF5/Mom</div>
+                    <div className="text-xs text-muted-foreground mt-1">S&amp;P 500 / CRSP {language === 'en' ? 'all stocks' : '全市场'} · GICS · WRDS FF3/FF5/Mom</div>
                   </button>
                   <button type="button" onClick={() => handleMarketModeChange('cn')}
                     className={`rounded-xl border p-4 text-left ${config.marketMode === 'cn' ? 'border-primary bg-primary/10' : 'border-border'}`}>
@@ -888,7 +897,7 @@ export const SettingsPage: React.FC = () => {
                   onChange={(event) => updateConfigField('dataSource', event.target.value as 'qlib' | 'wrds')}
                   className="w-full rounded-lg border border-input bg-background px-4 py-2 text-sm">
                   <option value="qlib">现有 Qlib 数据</option>
-                  <option value="wrds">WRDS：CRSP 动态 S&amp;P 500 + Compustat + Fama–French</option>
+                  <option value="wrds">WRDS：CRSP 动态 S&amp;P 500 / 全市场普通股 + Compustat + Fama–French</option>
                 </select>
               </div>}
 
@@ -928,14 +937,31 @@ export const SettingsPage: React.FC = () => {
                       className="w-full rounded-lg border border-input bg-background px-4 py-2 text-sm font-mono"
                     />
                   </div>
+                  <div>
+                    <label className="block text-sm font-medium mb-2">CRSP 全市场 Qlib 目录</label>
+                    <input
+                      type="text"
+                      value={config.wrdsAllQlibPath}
+                      placeholder="留空则使用项目内 data/qlib/wrds_crsp_all"
+                      onChange={(event) => updateConfigField('wrdsAllQlibPath', event.target.value)}
+                      className="w-full rounded-lg border border-input bg-background px-4 py-2 text-sm font-mono"
+                    />
+                    <p className="text-xs text-muted-foreground mt-1">
+                      由 CRSP Daily Stock File 构建，含三个股票池：crsp_all（全部普通股）、crsp_all_p5（上月末价格 ≥ $5）、crsp_top3000（上月末市值前 3000 家公司）。约 15 GB，请勿放在同步文件夹中。
+                    </p>
+                  </div>
                   <div className="flex flex-wrap gap-3">
                     <Button variant="outline" onClick={handleCheckWrds} disabled={checkingWrds}>
                       {checkingWrds && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
                       检查 WRDS 数据
                     </Button>
-                    <Button variant="primary" onClick={handleBuildWrds} disabled={buildingWrds}>
+                    <Button variant="primary" onClick={() => handleBuildWrds('sp500')} disabled={buildingWrds}>
                       {buildingWrds && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
                       构建/刷新动态 S&amp;P 500 Qlib
+                    </Button>
+                    <Button variant="outline" onClick={() => handleBuildWrds('crsp_all')} disabled={buildingCrsp}>
+                      {buildingCrsp && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+                      构建/刷新 CRSP 全市场 Qlib
                     </Button>
                   </div>
                   {wrdsStatus && (
@@ -946,6 +972,13 @@ export const SettingsPage: React.FC = () => {
                         <>
                           <div>WRDS 文件：{wrdsStatus.ready ? '齐全' : '缺少必要文件'}</div>
                           <div>Qlib 数据：{wrdsStatus.qlib?.built ? '已构建' : '尚未构建'}</div>
+                          <div>
+                            CRSP 全市场 Qlib：{!wrdsStatus.crsp_all_ready
+                              ? '缺少 CRSP/Stock - Version 2/Daily Stock File.zip'
+                              : wrdsStatus.crspAll?.built
+                                ? `已构建（${wrdsStatus.crspAll.manifest?.securities ?? '?'} 只证券；股票池 ${Object.entries(wrdsStatus.crspAll.universes || {}).filter(([, ok]) => ok).map(([name]) => name).join(', ')}）`
+                                : '尚未构建'}
+                          </div>
                           <div>FF 日频范围：{wrdsStatus.factor_ranges?.ff5_mom?.start} ～ {wrdsStatus.factor_ranges?.ff5_mom?.end}</div>
                           <div>标识口径：PERMNO；成分口径：按 MbrStartDt/MbrEndDt 动态替换</div>
                           <div>
@@ -1136,15 +1169,33 @@ export const SettingsPage: React.FC = () => {
                 <div>
                   <label className="block text-sm font-medium mb-2">默认市场</label>
                   <select
-                    value={config.defaultMarket}
+                    value={isCrspMarket(config.defaultMarket) ? 'crsp_all' : config.defaultMarket}
                     onChange={(e) => updateConfigField('defaultMarket', e.target.value)}
                     className="w-full rounded-lg border border-input bg-background px-4 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary transition-all"
                   >
                     <option value="csi300">CSI 300 (沪深300)</option>
                     <option value="csi500">CSI 500 (中证500)</option>
                     <option value="sp500">S&P 500</option>
+                    <option value="crsp_all">CRSP 全部普通股 (All US common stocks)</option>
                     <option value="binance_usdm">Binance USDT 永续</option>
                   </select>
+                  {isCrspMarket(config.defaultMarket) && (
+                    <div className="mt-3">
+                      <label className="block text-sm font-medium mb-2">CRSP 股票池过滤</label>
+                      <select
+                        value={crspFilterOf(config.defaultMarket)}
+                        onChange={(e) => updateConfigField('defaultMarket', CRSP_FILTER_MARKET[e.target.value as CrspFilter])}
+                        className="w-full rounded-lg border border-input bg-background px-4 py-2 text-sm focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary transition-all"
+                      >
+                        <option value="none">不过滤：全部普通股 (crsp_all)</option>
+                        <option value="price5">上月末价格 ≥ $5 (crsp_all_p5)</option>
+                        <option value="top3000">上月末市值前 3000 家公司 (crsp_top3000)</option>
+                      </select>
+                      <p className="text-xs text-muted-foreground mt-1">
+                        过滤每月重置，只用上月末的价格与市值（按 PERMCO 合并多类股份），不使用未来数据。需先构建 CRSP 全市场 Qlib。Kelly 153 回测仅支持 S&amp;P 500。
+                      </p>
+                    </div>
+                  )}
                 </div>
 
                 {config.marketMode === 'cn' && <div className="md:col-span-2 rounded-xl border border-border/60 p-4">

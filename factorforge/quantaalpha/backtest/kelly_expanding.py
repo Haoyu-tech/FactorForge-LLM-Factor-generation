@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from quantaalpha.backtest.benchmark_pin import COEFFICIENTS_SUFFIX
 
 ID_COLUMNS = {"permno", "eom", "ret_exc_lead1m", "ret_exc", "me"}
 
@@ -146,6 +147,14 @@ def cross_sectional_rank(frame: pd.DataFrame, factors: list[str]) -> pd.DataFram
     return (ranked * 2.0 - 1.0).astype("float32")
 
 
+def coefficient_frame(refit_date, factors: list[str], coef) -> pd.DataFrame:
+    """One row per factor in the model: its linear coefficient at this refit."""
+    values = np.asarray(coef, dtype=np.float64).reshape(-1)
+    if len(values) != len(factors):
+        raise ValueError(f"{len(values)} coefficients for {len(factors)} factors")
+    return pd.DataFrame({"refit_date": pd.Timestamp(refit_date), "factor": list(factors), "coef": values})
+
+
 def run_expanding_backtest(
     panel_path: str | Path,
     output_dir: str | Path,
@@ -167,6 +176,7 @@ def run_expanding_backtest(
     llm_factor_json: str | Path | None = None,
     llm_config: str | Path | None = None,
     llm_quality_filter: str = "all",
+    run_id: str | None = None,
 ) -> Path:
     import lightgbm as lgb
     from lightgbm import LGBMRegressor
@@ -382,6 +392,7 @@ def run_expanding_backtest(
     predictions: list[pd.DataFrame] = []
     selected_counts: list[int] = []
     selected_last: list[str] = []
+    coefficients: list[pd.DataFrame] = []
     for offset in range(0, len(test_dates), retrain_months):
         predict_dates = test_dates[offset: offset + retrain_months]
         refit_date = predict_dates[0]
@@ -434,6 +445,7 @@ def run_expanding_backtest(
                 selection="cyclic",
             )
             model.fit(fit_x, y_train)
+            coefficients.append(coefficient_frame(refit_date, selected, model.coef_))
             score = model.predict(predict_x)
         else:
             fit_x, predict_x = imputed_pair(x_train, predict_x)
@@ -443,6 +455,7 @@ def run_expanding_backtest(
                 max_iter=500,
             )
             model.fit(fit_x, y_train)
+            coefficients.append(coefficient_frame(refit_date, selected, model.coef_))
             score = model.predict(predict_x).reshape(-1)
         block = panel.loc[predict_mask, ["eom", "permno", "ret_exc_lead1m"]].copy()
         block["score"] = score
@@ -523,6 +536,13 @@ def run_expanding_backtest(
     timestamp = pd.Timestamp.now().strftime("%Y%m%d_%H%M%S")
     stem = f"kelly_jkp_{'llm_' if llm_columns else ''}expanding_{timestamp}"
     prediction_frame.to_parquet(output_dir / f"{stem}_predictions.parquet", index=False, compression="zstd")
+    coefficients_file = None
+    if coefficients:
+        coefficients_file = f"{stem}{COEFFICIENTS_SUFFIX}"
+        pd.concat(coefficients, ignore_index=True).to_parquet(
+            output_dir / coefficients_file, index=False, compression="zstd"
+        )
+    metrics["coefficients_file"] = coefficients_file
     result = {
         "experiment_name": stem,
         "factor_source": factor_source,
@@ -540,12 +560,20 @@ def run_expanding_backtest(
             "retrain_months": retrain_months,
             "min_train_years": min_train_years,
             "model_type": model_type,
+            "transaction_cost": transaction_cost,
+            "portfolio_mode": portfolio_mode,
+            "portfolio_optimization": bool(portfolio_optimization),
+            "correlation_pruning": bool(correlation_pruning),
+            "correlation_threshold": float(correlation_threshold) if correlation_pruning else None,
             "validation_detail": validation_detail,
             "missing_value_policy": "same_month_cross_sectional_median_after_rank; fully_missing_month=0",
             "selected_factors_last": selected_last,
         },
         "elapsed_seconds": time.time() - started,
     }
+    if run_id:
+        # Lets the caller load this run's file from the shared output folder.
+        result["run_id"] = str(run_id)
     output = output_dir / f"{stem}_backtest_metrics.json"
     output.write_text(json.dumps(result, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     from quantaalpha.backtest.retention import enforce_backtest_retention
@@ -582,6 +610,7 @@ def main() -> None:
     parser.add_argument("--llm-factor-json", help="LLM factor library added to the Kelly 153 factors")
     parser.add_argument("--llm-config", help="Backtest YAML used to evaluate the LLM factors")
     parser.add_argument("--llm-quality-filter", choices=["all", "high", "medium", "low"], default="all")
+    parser.add_argument("--run-id", default=None, help="Recorded in the metrics file for the caller")
     args = parser.parse_args()
     run_expanding_backtest(
         panel_path=args.panel,
@@ -604,6 +633,7 @@ def main() -> None:
         llm_factor_json=args.llm_factor_json,
         llm_config=args.llm_config,
         llm_quality_filter=args.llm_quality_filter,
+        run_id=args.run_id,
     )
 
 

@@ -1,7 +1,6 @@
 """Correlation analytics for cached factor signals."""
 from __future__ import annotations
 
-import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -9,17 +8,25 @@ import numpy as np
 import pandas as pd
 
 
-def _signal_source(info: dict[str, Any], cache_dir: Path) -> Path | None:
-    expression = str(info.get("factor_expression") or "")
-    if expression:
-        cached = cache_dir / f"{hashlib.md5(expression.encode()).hexdigest()}.pkl"
-        if cached.is_file():
-            return cached
-    h5_path = str((info.get("cache_location") or {}).get("result_h5_path") or "")
-    if h5_path:
-        candidate = Path(h5_path)
-        if candidate.is_file():
-            return candidate
+def _signal_source(info: dict[str, Any]) -> Path | None:
+    """The record's values: its scoped stable cache, else its mining run's values.
+
+    The caller sets ``signal_cache_path`` and ``store_dir`` from the record's
+    own library (see ``quantaalpha.factors.signal_cache``), so a factor is
+    never read from another market's or an older store build's cache.
+    """
+    from quantaalpha.factors.signal_cache import h5_is_current
+
+    cached = info.get("signal_cache_path")
+    if cached and Path(cached).is_file():
+        return Path(cached)
+    location = info.get("cache_location") or {}
+    h5_path = location.get("result_h5_path")
+    if h5_is_current(
+        h5_path, info.get("store_dir"), expression=info.get("factor_expression", ""),
+        cached_revision=location.get("formula_revision", ""),
+    ):
+        return Path(h5_path)
     return None
 
 
@@ -42,11 +49,10 @@ def _as_series(raw: Any, factor_name: str) -> pd.Series:
 
 def _monthly_signal(
     info: dict[str, Any],
-    cache_dir: Path,
     start_date: str,
     end_date: str,
 ) -> pd.Series:
-    source = _signal_source(info, cache_dir)
+    source = _signal_source(info)
     if source is None:
         raise FileNotFoundError("no factor value cache")
     raw = pd.read_pickle(source) if source.suffix.lower() == ".pkl" else pd.read_hdf(source)
@@ -80,12 +86,10 @@ def compute_factor_correlation(
     start_date: str,
     end_date: str,
     method: str = "spearman",
-    cache_dir: str | Path = "data/results/factor_cache",
     min_cross_section: int = 20,
 ) -> dict[str, Any]:
     if method not in {"spearman", "pearson"}:
         raise ValueError("method must be spearman or pearson")
-    cache_dir = Path(cache_dir)
     signals: list[pd.Series] = []
     available: list[dict[str, str]] = []
     unavailable: list[dict[str, str]] = []
@@ -93,7 +97,7 @@ def compute_factor_correlation(
         factor_id = str(info.get("factor_id") or "")
         factor_name = str(info.get("factor_name") or factor_id)
         try:
-            signal = _monthly_signal(info, cache_dir, start_date, end_date)
+            signal = _monthly_signal(info, start_date, end_date)
             signals.append(signal.rename(factor_id))
             available.append({"factorId": factor_id, "factorName": factor_name})
         except Exception as exc:
