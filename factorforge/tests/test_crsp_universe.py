@@ -196,3 +196,50 @@ def test_build_writes_three_universes_with_adjusted_prices(tmp_path, monkeypatch
     assert not (work / "wrds_crsp_all_raw").exists()
     assert not (work / "wrds_crsp_all_staging").exists()
     assert not any(path.name.startswith("._") for path in (store / "features").iterdir())
+
+
+def _split_export(path, date_column, last_base_date, vintage="20200401"):
+    """Move rows after ``last_base_date`` from a zipped export into a delta file beside it."""
+    frame = pd.read_csv(path)
+    late = frame[date_column] > last_base_date
+    _zip_csv(path, frame[~late])
+    _zip_csv(path.with_name(f"{path.stem}_delta_{vintage}.zip"), frame[late])
+
+
+def test_build_reads_delta_files_after_each_export(tmp_path):
+    """Rows of a later WRDS release, kept as ``<stem>_delta_<vintage>.zip`` beside the
+    daily stock file, the delisting file and the S&P 500 index file, are appended
+    when the store is built: the store is the one a single complete file gives."""
+    pytest.importorskip("pyarrow")
+    from quantaalpha.data.delisting_returns import MODERN_DELISTING_REL
+
+    project_root = Path(C.__file__).resolve().parents[2]
+    stores = {}
+    for name in ("whole", "split"):
+        root = tmp_path / name / "wrds"
+        _wrds_tree(root)
+        if name == "split":
+            _split_export(root / C.DSF_REL, "DlyCalDt", "2020-02-03")
+            _split_export(root / SP500_INDEX_REL, "DlyCalDt", "2020-02-03")
+            _split_export(root / MODERN_DELISTING_REL, "DelistingDt", "2020-01-31")
+            # macOS AppleDouble companions on exFAT must not be read as deltas.
+            delta = root / C.DSF_REL
+            delta.with_name(f"._{delta.stem}_delta_20200401.zip").write_bytes(b"\x00\x05\x16\x07")
+        stores[name] = tmp_path / name / "qlib" / "wrds_crsp_all"
+        manifest = C.build_crsp_all_qlib(
+            root, stores[name], project_root, "2020-01-01", "2020-12-31", block_size=1 << 12,
+            top_n=1, work_dir=tmp_path / name / "work",
+        )
+    whole, split = stores["whole"], stores["split"]
+
+    for universe in ("crsp_all", "crsp_all_p5", "crsp_top3000"):
+        path = Path("instruments") / f"{universe}.txt"
+        assert (split / path).read_text() == (whole / path).read_text()
+    assert (split / "calendars" / "day.txt").read_text() == (whole / "calendars" / "day.txt").read_text()
+    for symbol, field in [("p1", "close"), ("p1", "volume"), ("p2", "ret_total"), ("^gspc", "close")]:
+        assert _feature(split, symbol, field) == pytest.approx(_feature(whole, symbol, field), nan_ok=True)
+    # The split on 2020-02-04 is in the delta: base-file prices are still adjusted for it.
+    assert _feature(split, "p1", "close")["2020-01-30"] == 50.0
+    # The delisting return is only in the delisting delta.
+    assert _feature(split, "p2", "ret_total")["2020-02-03"] == pytest.approx(1.01 * 0.5 - 1.0)
+    assert manifest["source_parts"] == ["Daily Stock File.zip", "Daily Stock File_delta_20200401.zip"]

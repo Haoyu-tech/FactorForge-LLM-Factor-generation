@@ -10,6 +10,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .deltas import source_parts
+
+LEGACY_DELISTING_REL = Path("CRSP/Legacy Data  Stock  Events/CRSP Stock Events - Delisting Information.zip")
+MODERN_DELISTING_REL = Path("CRSP/Stock - Version 2/Delisting Information.zip")
+
 
 def load_delisting_returns(wrds_root: str | Path) -> pd.DataFrame:
     """Return one CRSP delisting return per PERMNO/date using standard imputation.
@@ -17,10 +22,10 @@ def load_delisting_returns(wrds_root: str | Path) -> pd.DataFrame:
     Observed DLRET is retained.  A missing performance-related delisting return
     (DLSTCD 500 or 520--584) is set to -30% on NYSE/AMEX and -55% on NASDAQ;
     other missing values are zero.  Values are bounded below by -100%.
+    The version 2 file is read with its delta files (``deltas.source_parts``).
     """
     root = Path(wrds_root)
-    legacy = root / "CRSP" / "Legacy Data  Stock  Events" / "CRSP Stock Events - Delisting Information.zip"
-    modern = root / "CRSP" / "Stock - Version 2" / "Delisting Information.zip"
+    legacy = root / LEGACY_DELISTING_REL
     with zipfile.ZipFile(legacy) as archive:
         member = next(x for x in archive.infolist() if not x.is_dir())
         with archive.open(member) as stream:
@@ -32,10 +37,15 @@ def load_delisting_returns(wrds_root: str | Path) -> pd.DataFrame:
 
     # Version 2 is preferred for observed values and dates; legacy codes are
     # retained solely for the accepted missing-return imputation rule.
-    with zipfile.ZipFile(modern) as archive:
-        member = next(x for x in archive.infolist() if not x.is_dir())
-        with archive.open(member) as stream:
-            new = pd.read_csv(stream, usecols=["PERMNO", "DelistingDt", "DelRet", "PrimaryExch"], low_memory=False)
+    parts = []
+    for modern in source_parts(root / MODERN_DELISTING_REL):
+        with zipfile.ZipFile(modern) as archive:
+            member = next(x for x in archive.infolist() if not x.is_dir())
+            with archive.open(member) as stream:
+                parts.append(pd.read_csv(stream, usecols=["PERMNO", "DelistingDt", "DelRet", "PrimaryExch"],
+                                         low_memory=False))
+    # A delta holds only (PERMNO, DelistingDt) keys the files before it lack.
+    new = pd.concat(parts, ignore_index=True)
     new.columns = ["permno", "date", "modern_return", "primary_exchange"]
     new["date"] = pd.to_datetime(new["date"], errors="coerce")
     new["permno"] = pd.to_numeric(new["permno"], errors="coerce")

@@ -51,6 +51,7 @@ def test_pnl_is_dated_on_the_session_the_label_return_is_earned():
         summary = result["day"]["portfolio_analytics"][leg]
         assert [point["date"] for point in summary["daily_net_returns"]] == earned
         assert [point["date"] for point in summary["curve"]] == earned
+        assert [point["date"] for point in summary["cost_sensitivity"]["levels"][0]["curve"]] == earned
     decile = result["day"]["decile_analytics"]["group_1"]
     assert [point["date"] for point in decile["daily_net_returns"]] == earned
 

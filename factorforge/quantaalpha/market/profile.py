@@ -158,11 +158,14 @@ def apply_market_eligibility(signal, frame, environment: dict[str, str] | None =
         return normalized[~normalized.index.duplicated(keep="last")].sort_index()
 
     result = canonicalize(result)
-    frame = canonicalize(frame)
-    if profile := get_market_profile(env):
-        if profile.mode == "crypto" and "listing_age_days" in frame:
-            minimum = float(env.get("CRYPTO_MIN_LISTING_DAYS", "90"))
-            result = result.where(frame["listing_age_days"].reindex(result.index) >= minimum)
+    profile = get_market_profile(env)
+    # Only the crypto and A-share rules read the frame; canonicalizing it
+    # (a full copy and sort of every universe row) is skipped for the rest.
+    if profile.mode in {"crypto", "cn"}:
+        frame = canonicalize(frame)
+    if profile.mode == "crypto" and "listing_age_days" in frame:
+        minimum = float(env.get("CRYPTO_MIN_LISTING_DAYS", "90"))
+        result = result.where(frame["listing_age_days"].reindex(result.index) >= minimum)
     # The A-share ST and new-stock rules must not also apply to crypto
     # contracts; crypto frames carry the same listing_age_days field.
     if profile.mode == "cn" and str(env.get("CN_EXCLUDE_ST", "true")).lower() in {"1", "true", "yes", "on"} and "is_st" in frame:

@@ -7,6 +7,11 @@ import pandas as pd
 
 VALID_FREQUENCIES = ("day", "week", "month")
 
+# One-way costs, in basis points per dollar traded, at which every portfolio
+# leg's net return is recomputed (see :func:`cost_sensitivity`).
+COST_SENSITIVITY_BPS = (3, 5, 10, 20, 30, 50, 75, 100)
+COST_SENSITIVITY_LEGS = ("long", "short", "long_short")
+
 
 def default_periods_per_year(environment=None) -> float:
     """Return observations per year: 252 trading days for equities, 365.25 for crypto.
@@ -50,10 +55,29 @@ def _earned_sessions(dates, calendar, horizon):
     return sessions[positions]
 
 
+def _is_normalized(index):
+    """Whether ``_series`` would rebuild ``index`` into the same values: a sorted,
+    unique (datetime, instrument) index of datetime64[ns] dates and str names."""
+    if not isinstance(index, pd.MultiIndex) or list(index.names) != ["datetime", "instrument"]:
+        return False
+    dates, names = index.levels
+    if dates.dtype != "datetime64[ns]" or names.dtype != object:
+        return False
+    if any(type(value) is not str for value in names):
+        return False
+    if any(len(codes) and codes.min() < 0 for codes in index.codes):
+        return False  # a missing date or name
+    return index.is_monotonic_increasing and index.is_unique
+
+
 def _series(data, name):
     s = data if isinstance(data, pd.Series) else data.iloc[:, 0]
     if not isinstance(s.index, pd.MultiIndex) or s.index.nlevels < 2:
         raise ValueError(f"{name} must use a datetime/instrument MultiIndex")
+    if _is_normalized(s.index):
+        # Rebuilding would give the same index and order; the values are copied
+        # as before, so callers still get a series of their own.
+        return s.copy()
     names = list(s.index.names)
     di = names.index("datetime") if "datetime" in names else 0
     ii = names.index("instrument") if "instrument" in names else 1
@@ -140,6 +164,113 @@ def _summary(rows, rebalances, periods_per_year=252.0):
             for d, v in net.items()
         ],
     }
+
+def _wealth_path(gross, turnover, borrow, cost):
+    """Cumulative wealth when every unit of turnover is charged ``cost``; clipped as in ``_summary``."""
+    net = np.clip(gross - turnover * cost - borrow, -.999999, None)
+    return net, np.cumprod(1.0 + net)
+
+
+def cost_sensitivity(rows, periods_per_year=252.0, levels_bps=COST_SENSITIVITY_BPS):
+    """Net performance of one portfolio at each one-way cost level in ``levels_bps``.
+
+    Turnover is measured from weights that drift with gross returns, so it does
+    not depend on the cost charged. The net return at cost c is therefore
+    ``gross - turnover * c - borrow`` on every day, the same formula the
+    backtest applies at its configured cost; nothing is re-simulated.
+
+    ``break_even_bps`` is the cost at which the compounded net return over the
+    whole sample is zero (None when the portfolio loses money before costs or
+    never trades). ``annual_drag_per_10bps`` is the yearly return 10 bp of cost
+    removes: annualized turnover x 0.001.
+    """
+    if not rows:
+        return {}
+    frame = pd.DataFrame(rows).set_index("date").sort_index()
+    gross = frame.gross_return.to_numpy(dtype=float)
+    turnover = frame.turnover.to_numpy(dtype=float)
+    borrow = frame.borrow_cost.to_numpy(dtype=float)
+    dates = [d.strftime("%Y-%m-%d") for d in frame.index]
+    periods, ppy = len(frame), float(periods_per_year)
+    levels = []
+    for bps in levels_bps:
+        net, wealth = _wealth_path(gross, turnover, borrow, bps / 1e4)
+        std = float(np.std(net, ddof=1)) if periods > 1 else 0.0
+        drawdown = wealth / np.maximum(np.maximum.accumulate(wealth), 1.0) - 1
+        levels.append({
+            "bps": bps,
+            "annualized_net_return": float(wealth[-1] ** (ppy / periods) - 1.0),
+            "total_net_return": float(wealth[-1] - 1.0),
+            "sharpe_ratio": float(net.mean() / std * np.sqrt(ppy)) if std > 0 else 0.0,
+            "max_drawdown": float(drawdown.min()),
+            "curve": [{"date": d, "value": float(v - 1)} for d, v in zip(dates, wealth)],
+        })
+
+    def final_wealth(bps):
+        return float(_wealth_path(gross, turnover, borrow, bps / 1e4)[1][-1])
+
+    break_even = None
+    if turnover.sum() > 0 and final_wealth(0.0) > 1.0:
+        low, high = 0.0, 1e4
+        if final_wealth(high) < 1.0:
+            for _ in range(80):
+                middle = (low + high) / 2
+                low, high = (middle, high) if final_wealth(middle) > 1.0 else (low, middle)
+            break_even = (low + high) / 2
+    return {
+        "levels": levels,
+        "break_even_bps": break_even,
+        "annual_drag_per_10bps": float(turnover.mean() * ppy * 1e-3),
+    }
+
+
+def compact_cost_sensitivity(analytics, max_points=300, base_cost=None, legs=COST_SENSITIVITY_LEGS):
+    """The cost-sensitivity results of every frequency and leg, compact enough to store.
+
+    Curves share one sampled date list per leg; the last date is always kept.
+    """
+    frequencies = {}
+    for frequency, payload in (analytics or {}).items():
+        blocks = {}
+        for leg in legs:
+            summary = (payload.get("portfolio_analytics") or {}).get(leg) or {}
+            sensitivity = summary.get("cost_sensitivity") or {}
+            levels = sensitivity.get("levels") or []
+            if not levels or not levels[0].get("curve"):
+                continue
+            curve_dates = [point["date"] for point in levels[0]["curve"]]
+            step = max(1, int(np.ceil(len(curve_dates) / max_points)))
+            keep = list(range(0, len(curve_dates), step))
+            if keep[-1] != len(curve_dates) - 1:
+                keep.append(len(curve_dates) - 1)
+            blocks[leg] = {
+                "breakEvenBps": sensitivity.get("break_even_bps"),
+                "annualDragPer10Bps": sensitivity.get("annual_drag_per_10bps"),
+                "averageTurnoverPerRebalance": summary.get("average_turnover_per_rebalance"),
+                "annualizedTurnover": summary.get("annualized_turnover"),
+                "levels": [{
+                    "bps": level["bps"],
+                    "annualizedNetReturn": round(level["annualized_net_return"], 8),
+                    "totalNetReturn": round(level["total_net_return"], 8),
+                    "sharpeRatio": round(level["sharpe_ratio"], 8),
+                    "maxDrawdown": round(level["max_drawdown"], 8),
+                } for level in levels],
+                "dates": [curve_dates[i] for i in keep],
+                "curves": {
+                    str(level["bps"]): [round(level["curve"][i]["value"], 6) for i in keep]
+                    for level in levels
+                },
+            }
+        if blocks:
+            frequencies[frequency] = blocks
+    if not frequencies:
+        return {}
+    return {
+        "levelsBps": list(COST_SENSITIVITY_BPS),
+        "baseBps": round(float(base_cost) * 1e4, 4) if base_cost is not None else None,
+        "frequencies": frequencies,
+    }
+
 
 def held_returns(weights, day_returns, missing_return=0.0):
     """Returns earned by held names, and the gross weight whose return is missing.
@@ -278,6 +409,8 @@ def calculate_multi_frequency_analytics(signal, realized, frequencies=("day",), 
                 nav = 1.0 + gross
                 current[name] = (cols, weight * (1.0 + r) / nav) if np.isfinite(nav) and nav > 1e-9 else empty
         portfolios = {n: _summary(records[n], count, ppy) for n in ("long", "short", "long_short") if records[n]}
+        for n, summary in portfolios.items():
+            summary["cost_sensitivity"] = cost_sensitivity(records[n], ppy)
         deciles = {n: _summary(records[n], count, ppy) for n in (f"group_{i}" for i in range(1, 11)) if records[n]}
         dr = pd.Series({int(n.split("_")[1]): v["annualized_net_return"] for n, v in deciles.items()})
         output[frequency] = {"portfolio_analytics": portfolios, "decile_analytics": deciles,
@@ -420,6 +553,13 @@ def calculate_industry_aware_analytics(
     robustness_level = robustness_level or (
         "ggroup" if "ggroup" in levels else (levels[1] if len(levels) > 1 else primary_level)
     )
+    # Every step below normalizes its inputs; doing it once here lets each of
+    # them take the already-normalized path instead of rebuilding the same
+    # index again (returns are used five times, classifications three).
+    signal = _series(signal, "signal")
+    realized = _series(realized, "return")
+    if classifications is not None:
+        classifications = _normalize_classifications(classifications, levels)
     primary_signal = industry_rank_signal(signal, classifications, primary_level, levels)
     if primary_signal.empty:
         # Missing classifications must not discard an otherwise valid factor.

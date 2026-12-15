@@ -307,13 +307,16 @@ def _finish_store(
                 daily[field] = np.nan
         daily.to_csv(path, index=False)
 
-    index_source = root / SP500_INDEX_REL
-    with zipfile.ZipFile(index_source) as archive:
-        member = next(info for info in archive.infolist() if not info.is_dir())
-        with archive.open(member) as stream:
-            index_frame = pd.read_csv(
-                stream, usecols=["DlyCalDt", "DlyTotRet", "DlyTotInd"], low_memory=False
-            )
+    from .deltas import source_parts
+    index_parts = []
+    for index_source in source_parts(root / SP500_INDEX_REL):
+        with zipfile.ZipFile(index_source) as archive:
+            member = next(info for info in archive.infolist() if not info.is_dir())
+            with archive.open(member) as stream:
+                index_parts.append(pd.read_csv(
+                    stream, usecols=["DlyCalDt", "DlyTotRet", "DlyTotInd"], low_memory=False
+                ))
+    index_frame = pd.concat(index_parts, ignore_index=True)
     index_frame["date"] = pd.to_datetime(index_frame["DlyCalDt"], errors="coerce")
     index_frame = index_frame[
         (index_frame["date"] >= start_date) & (index_frame["date"] <= end_date)

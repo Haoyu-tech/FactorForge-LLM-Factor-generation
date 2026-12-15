@@ -197,4 +197,4 @@ npm run build
 
 ## 项目基础
 
-FactorForge 基于 QuantaAlpha 代码扩展，保留其 Python 包名和原作者元数据，并使用 Qlib、FastAPI、React、LightGBM 等组件。底层框架文档见 [`factorforge/README_EN.md`](factorforge/README_EN.md)。
+FactorForge 基于 QuantaAlpha 代码扩展，保留其 Python 包名和原作者元数据，并使用 Qlib、FastAPI、React、LightGBM 等组件。底层框架文档见 [`factorforge/QUANTAALPHA_EN.md`](factorforge/QUANTAALPHA_EN.md)。

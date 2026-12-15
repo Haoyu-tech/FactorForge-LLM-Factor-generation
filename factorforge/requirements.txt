@@ -60,3 +60,6 @@ pyqlib                     # Qlib quantitative research framework
 
 # Local A-share market.db adapter
 duckdb>=1.4,<2
+
+# Parquet I/O for the WRDS, Kelly and I/B/E/S adapters; <19 keeps NumPy 1.x support
+pyarrow<19

@@ -70,6 +70,8 @@ def _cached(env, tmp_path, **changes):
         "formulaRevision": formula_revision(EXPRESSION),
         # Evaluation reads the process environment under the given settings.
         "settingsKey": split_settings_key({**os.environ, **env}, tmp_path),
+        # A current result carries cost-sensitivity curves; one without them is recomputed.
+        "costSensitivity": {},
     }
     result.update(changes)
     return result
@@ -174,3 +176,12 @@ def test_evaluation_version_is_part_of_the_key(tmp_path, monkeypatch):
     before = split_settings_key(env, tmp_path)
     monkeypatch.setattr(split_evaluation, "SPLIT_EVALUATION_VERSION", "next")
     assert split_settings_key(env, tmp_path) != before
+
+
+def test_a_result_saved_before_cost_curves_is_recomputed(tmp_path):
+    env = _env(_store(tmp_path))
+    cached = _cached(env, tmp_path)
+    cached.pop("costSensitivity")
+    library = _library(tmp_path, cached)
+    with pytest.raises(Recomputed):
+        _evaluate(library, env, tmp_path)
