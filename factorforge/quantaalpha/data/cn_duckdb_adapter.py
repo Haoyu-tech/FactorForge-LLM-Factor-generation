@@ -14,6 +14,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from quantaalpha.data.qlib_dump import dump_bin_script
+
 
 UNIVERSES = {
     "csi300": "000300.SH",
@@ -380,7 +382,7 @@ def build_cn_qlib(
                "turnover_rate", "turnover_rate_f", "volume_ratio", "pe", "pe_ttm", "pb", "ps_ttm",
                "total_share", "float_share", "free_share", "total_mv", "circ_mv", "is_st", "listing_age_days",
                *FINANCIAL_FIELDS, "fundamental_age_days", *SW_FIELDS]
-    dump_script = Path(project_root) / "tools" / "qlib-source" / "scripts" / "dump_bin.py"
+    dump_script = dump_bin_script(project_root)
     subprocess.run([
         sys.executable, str(dump_script), "dump_all", "--data_path", str(staging),
         "--qlib_dir", str(binary), "--freq", "day", "--date_field_name", "date",
