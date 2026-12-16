@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from quantaalpha.data.qlib_dump import dump_bin_script
+
 SP500_REL = Path("CRSP/Index - Version 2/S&P 500 Index Constituents.zip")
 SP500_INDEX_REL = Path("CRSP/Index - Version 2/CRSP Daily Index and Portfolios on S&P 500.zip")
 FF3_REL = Path("CRSP/FamaFactor/Fama-French 3 Factors Plus Momentum - Daily Frequency.zip")
@@ -336,7 +338,7 @@ def _finish_store(
     # exFAT/network drives) would otherwise become bogus instruments.
     for apple_double in staging.glob("._*"):
         apple_double.unlink()
-    dump_script = Path(project_root) / "tools" / "qlib-source" / "scripts" / "dump_bin.py"
+    dump_script = dump_bin_script(project_root)
     subprocess.run([
         sys.executable, str(dump_script), "dump_all", "--data_path", str(staging),
         "--qlib_dir", str(binary_staging), "--freq", "day", "--date_field_name", "date",
