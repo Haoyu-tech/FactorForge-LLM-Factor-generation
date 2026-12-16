@@ -33,6 +33,17 @@ npm run dev                  # 在另一个终端启动前端：http://localhost
 
 测试：`python -m pytest tests -q`。前端类型检查与构建：在 `frontend-v2/` 下运行 `npm run build`。
 
+## 时序回测（BTC / ETH，1 小时与 30 分钟）
+
+「时序回测」页对单个币种预测涨跌，决定做多、做空或空仓；其他回测则是在同一天横向比较多个标的。先在页面上填写 K 线数据目录（保存为 `TIMESERIES_DATA_DIR`）。目录中需有形如 `btc_usdt_perp_1h_*.csv` 或 `btc_usdt_perp_30m_*.csv` 的文件，包含 `timestamp`（K 线开始时间，UTC 毫秒）、`open`、`high`、`low`、`close`、`volume`。后端运行在 WSL 时可直接填写 Windows 路径。
+
+- 信号在 K 线收盘时产生，下一根开盘价成交。
+- 因子先做滚动标准化，再用岭回归预测；模型每 3 个月只用此前数据重新训练，交易门槛只用验证期选择。
+- 结果计入交易成本；已构建日频 Crypto 数据时还计入资金费（当日总额平均分摊到各根 K 线）。
+- 公式可用 `$open`、`$high`、`$low`、`$close`、`$volume`、`$return`，窗口按 K 线根数计算。`RANK`、`ZSCORE` 等多标的比较函数不可用。
+
+代码在 `quantaalpha/timeseries/`，结果保存在 `data/results/timeseries/`。
+
 ## 目录结构
 
 ```text
@@ -52,15 +63,3 @@ Python 包名保留为 `quantaalpha`，以兼容原有代码。
 FactorForge 基于 [QuantaAlpha](https://github.com/QuantaAlpha/QuantaAlpha)（[arXiv:2602.07085](https://arxiv.org/abs/2602.07085)）扩展，保留其 Python 包名和 `pyproject.toml` 中的原作者信息，并使用 Qlib、RD-Agent、FastAPI、React、LightGBM 等组件。QuantaAlpha 的原始文档保留在 [QUANTAALPHA.md](QUANTAALPHA.md)（English: [QUANTAALPHA_EN.md](QUANTAALPHA_EN.md)），其 MIT 许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 研究结果仅供研究参考，不代表实盘交易表现。
-
-## Time-series backtest (BTC / ETH, 1h and 30m)
-
-The **Time Series** page forecasts one asset and goes long, short or flat; the other backtests compare many assets on each date. Set the bar data folder on the page (stored as `TIMESERIES_DATA_DIR`). It must contain files named `btc_usdt_perp_1h_*.csv` or `btc_usdt_perp_30m_*.csv`, with `timestamp` (bar open, ms UTC), `open`, `high`, `low`, `close` and `volume`. A Windows path works when the backend runs in WSL.
-
-- A signal forms at a bar's close and fills at the next open.
-- A ridge model on trailing z-scores is refitted every 3 months on earlier bars only. The trading threshold is chosen on the validation period.
-- Results include trading cost and, when the daily crypto Qlib store is built, funding (daily total spread over the day's bars).
-- Formulas may use `$open`, `$high`, `$low`, `$close`, `$volume` and `$return`. Windows count bars. Functions that compare assets, such as `RANK` and `ZSCORE`, are refused.
-
-Code: `quantaalpha/timeseries/`. Results: `data/results/timeseries/`.
-
