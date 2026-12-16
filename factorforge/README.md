@@ -33,14 +33,30 @@ npm run dev                  # 在另一个终端启动前端：http://localhost
 
 测试：`python -m pytest tests -q`。前端类型检查与构建：在 `frontend-v2/` 下运行 `npm run build`。
 
-## 时序回测（BTC / ETH，1 小时与 30 分钟）
+## 时序回测（BTC / ETH，30 分钟至日线）
 
-「时序回测」页对单个币种预测涨跌，决定做多、做空或空仓；其他回测则是在同一天横向比较多个标的。先在页面上填写 K 线数据目录（保存为 `TIMESERIES_DATA_DIR`）。目录中需有形如 `btc_usdt_perp_1h_*.csv` 或 `btc_usdt_perp_30m_*.csv` 的文件，包含 `timestamp`（K 线开始时间，UTC 毫秒）、`open`、`high`、`low`、`close`、`volume`。后端运行在 WSL 时可直接填写 Windows 路径。
+「时序回测」页对单个币种预测涨跌，决定做多、做空或空仓；其他回测则是在同一天横向比较多个标的。先在页面上填写 K 线数据目录（保存为 `TIMESERIES_DATA_DIR`）。目录中需有形如 `btc_usdt_perp_1h_*.csv` 的文件（频率可为 `30m`、`1h`、`4h`、`1d`；分钟因子另需 `1m`），包含 `timestamp`（K 线开始时间，UTC 毫秒）、`open`、`high`、`low`、`close`、`volume`。后端运行在 WSL 时可直接填写 Windows 路径。
 
 - 信号在 K 线收盘时产生，下一根开盘价成交。
 - 因子先做滚动标准化，再用岭回归预测；模型每 3 个月只用此前数据重新训练，交易门槛只用验证期选择。
 - 结果计入交易成本；已构建日频 Crypto 数据时还计入资金费（当日总额平均分摊到各根 K 线）。
 - 公式可用 `$open`、`$high`、`$low`、`$close`、`$volume`、`$return`，窗口按 K 线根数计算。`RANK`、`ZSCORE` 等多标的比较函数不可用。
+
+### 用分钟数据构造低频因子
+
+`M_*` 函数把每根 K 线内部的 1 分钟数据汇总成一个数，之后可像普通字段一样使用：
+
+```text
+intrabar_volatility = TS_MEAN(M_STD($return), 24)
+up_volume_share     = M_SUM($volume * ($return > 0)) / (M_SUM($volume) + 1e-12)
+late_volume_share   = M_SUM($volume * ($progress > 0.75)) / (M_SUM($volume) + 1e-12)
+vwap_gap            = $close / (M_SUM($close * $volume) / (M_SUM($volume) + 1e-12)) - 1
+```
+
+- 可用函数：`M_SUM`、`M_MEAN`、`M_STD`、`M_SKEW`、`M_KURT`、`M_MAX`、`M_MIN`、`M_FIRST`、`M_LAST`、`M_CORR(x, y)`。
+- 括号内的 `$open`、`$close`、`$volume`、`$return` 等是分钟值，`$progress` 是该分钟在 K 线内的位置（0 到 1）。支持四则运算、比较、`&&`、`||`、`ABS`、`SIGN`、`LOG`、`SQRT`、`MAX`、`MIN`，不支持滚动窗口和嵌套；用乘以条件的方式筛选分钟。
+- 只用到当前及更早 K 线内的分钟，不使用未来数据。
+- 「时序挖掘」中勾选「用 1 分钟数据构造因子」后，GPT 会使用这些函数。
 
 ### 时序因子挖掘
 

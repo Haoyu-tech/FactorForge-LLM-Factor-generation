@@ -688,6 +688,7 @@ export interface TimeSeriesConfig {
   dataDir: string;
   /** Intervals available per symbol. */
   symbols: Record<string, string[]>;
+  minuteSymbols: string[];
   libraryFormulas: TimeSeriesFormula[];
 }
 
@@ -745,6 +746,7 @@ export interface TimeSeriesMiningParams extends Omit<TimeSeriesParams, 'refitMon
   direction: string;
   rounds: number;
   factorsPerRound: number;
+  useMinutes: boolean;
 }
 
 export interface MinedTimeSeriesFactor extends TimeSeriesFormula {

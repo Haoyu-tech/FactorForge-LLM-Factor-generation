@@ -13,7 +13,7 @@ import {
 } from '@/services/api';
 import type { MinedTimeSeriesFactor, TimeSeriesMiningTask } from '@/services/api';
 import { formatTokens } from '@/utils/runInfo';
-import { TIME_SERIES_LOAD_EVENT } from '@/utils/timeSeries';
+import { INTERVALS, TIME_SERIES_LOAD_EVENT, holdingTime } from '@/utils/timeSeries';
 import type { TimeSeriesPreset } from '@/utils/timeSeries';
 
 const REASONS: Record<string, [string, string]> = {
@@ -31,6 +31,8 @@ export const TimeSeriesMiningPanel: React.FC<{ onOpenBacktest: () => void }> = (
   const zh = language === 'zh';
   const t = (chinese: string, english: string) => (zh ? chinese : english);
   const [symbols, setSymbols] = useState<Record<string, string[]> | null>(null);
+  const [minuteSymbols, setMinuteSymbols] = useState<string[]>([]);
+  const [useMinutes, setUseMinutes] = useState(true);
   const [symbol, setSymbol] = useState('');
   const [interval, setInterval_] = useState('1h');
   const [direction, setDirection] = useState('');
@@ -54,10 +56,12 @@ export const TimeSeriesMiningPanel: React.FC<{ onOpenBacktest: () => void }> = (
     getTimeSeriesConfig().then((response) => {
       const found = response.data?.symbols ?? {};
       setSymbols(found);
+      setMinuteSymbols(response.data?.minuteSymbols ?? []);
       setSymbol((previous) => previous || Object.keys(found)[0] || '');
     }).catch((reason) => setError(String(reason?.message ?? reason)));
   }, []);
 
+  const hasMinutes = minuteSymbols.includes(symbol);
   const intervals = symbols?.[symbol] ?? [];
   useEffect(() => {
     if (intervals.length && !intervals.includes(interval)) setInterval_(intervals[0]);
@@ -102,6 +106,7 @@ export const TimeSeriesMiningPanel: React.FC<{ onOpenBacktest: () => void }> = (
   const start = () => act(async () => {
     const response = await startTimeSeriesMining({
       symbol, interval, direction: direction.trim(), rounds, factorsPerRound: perRound, horizon, mode, costBps, segments,
+      useMinutes: useMinutes && hasMinutes,
     });
     setTask(response.data?.task ?? null);
   });
@@ -142,11 +147,11 @@ export const TimeSeriesMiningPanel: React.FC<{ onOpenBacktest: () => void }> = (
               <select className={inputClass} value={symbol} onChange={(e) => setSymbol(e.target.value)}>{Object.keys(symbols ?? {}).map((name) => <option key={name}>{name}</option>)}</select>
             </label>
             <label className="text-sm">{t('K 线频率', 'Bar interval')}
-              <select className={inputClass} value={interval} onChange={(e) => setInterval_(e.target.value)}>{intervals.map((value) => <option key={value} value={value}>{value === '1h' ? t('1 小时', '1 hour') : t('30 分钟', '30 minutes')}</option>)}</select>
+              <select className={inputClass} value={interval} onChange={(e) => setInterval_(e.target.value)}>{intervals.map((value) => <option key={value} value={value}>{INTERVALS[value]?.[zh ? 'zh' : 'en'] ?? value}</option>)}</select>
             </label>
             <label className="text-sm">{t('挖掘轮数', 'Rounds')}<input type="number" min={1} max={20} className={inputClass} value={rounds} onChange={(e) => setRounds(Number(e.target.value))} /></label>
             <label className="text-sm">{t('每轮因子数', 'Factors per round')}<input type="number" min={1} max={5} className={inputClass} value={perRound} onChange={(e) => setPerRound(Number(e.target.value))} /></label>
-            <label className="text-sm">{t('持有 K 线数', 'Bars held')}<input type="number" min={1} max={336} className={inputClass} value={horizon} onChange={(e) => setHorizon(Number(e.target.value))} /></label>
+            <label className="text-sm">{t('持有 K 线数', 'Bars held')}<input type="number" min={1} max={336} className={inputClass} value={horizon} onChange={(e) => setHorizon(Number(e.target.value))} /><span className="text-xs text-muted-foreground">{holdingTime(horizon, interval, zh)}</span></label>
             <label className="text-sm">{t('方向', 'Direction')}
               <select className={inputClass} value={mode} onChange={(e) => setMode(e.target.value as 'long' | 'long_short')}>
                 <option value="long_short">{t('可多可空', 'Long and short')}</option><option value="long">{t('只做多', 'Long only')}</option>
@@ -154,6 +159,14 @@ export const TimeSeriesMiningPanel: React.FC<{ onOpenBacktest: () => void }> = (
             </label>
             <label className="text-sm">{t('单边成本（bps）', 'Cost per side (bps)')}<input type="number" min={0} max={100} step={0.5} className={inputClass} value={costBps} onChange={(e) => setCostBps(Number(e.target.value))} /></label>
           </div>
+          <label className={`flex items-start gap-2 text-sm ${hasMinutes ? '' : 'opacity-50'}`}>
+            <input type="checkbox" className="mt-1" disabled={!hasMinutes} checked={useMinutes && hasMinutes} onChange={(e) => setUseMinutes(e.target.checked)} />
+            <span><span className="font-medium">{t('用 1 分钟数据构造因子', 'Build factors from 1-minute data')}</span>
+              <span className="block text-xs text-muted-foreground">{hasMinutes
+                ? t('把每根 K 线内部的分钟数据汇总成波动、偏度、量价分布等特征，再组成低频因子。', 'Summarizes the minutes inside each bar into volatility, skew or volume-profile features and builds lower-frequency factors from them.')
+                : t('数据目录中没有该币种的 1 分钟文件。', 'The data folder has no 1-minute file for this asset.')}</span>
+            </span>
+          </label>
           <div className="grid gap-4 md:grid-cols-3">
             {([['train', t('训练期', 'Training')], ['valid', t('验证期', 'Validation')], ['test', t('测试期（不参与挖掘）', 'Test (not used here)')]] as const).map(([key, label]) => (
               <div key={key} className="text-sm">{label}

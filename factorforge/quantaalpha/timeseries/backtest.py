@@ -21,7 +21,7 @@ THRESHOLD_QUANTILES = (0.0, 0.5, 0.7, 0.8, 0.9, 0.95)
 COST_LEVELS_BPS = (0.0, 1.0, 2.0, 5.0, 10.0)
 NORMALIZE_DAYS = 30
 RIDGE = 0.01
-MIN_FIT_ROWS = 1000
+MIN_FIT_ROWS = 250
 
 
 def bar_returns(bars: pd.DataFrame) -> pd.Series:

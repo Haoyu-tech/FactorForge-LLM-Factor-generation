@@ -12,9 +12,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-BARS_PER_DAY = {"30m": 48, "1h": 24}
-BAR_DELTA = {"30m": pd.Timedelta(minutes=30), "1h": pd.Timedelta(hours=1)}
-_FILE = re.compile(r"^([a-z0-9]+)_usdt_perp_(30m|1h)(?:_.*)?\.csv$", re.IGNORECASE)
+BARS_PER_DAY = {"30m": 48, "1h": 24, "4h": 6, "1d": 1}
+_FILE = re.compile(r"^([a-z0-9]+)_usdt_perp_(1m|30m|1h|4h|1d)(?:_.*)?\.csv$", re.IGNORECASE)
 _COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
 
 
@@ -45,6 +44,15 @@ def load_bars(data_dir: str | Path, symbol: str, interval: str) -> pd.DataFrame:
     """OHLCV indexed by bar open time (UTC, naive). Raises on duplicate or missing bars."""
     if interval not in BARS_PER_DAY:
         raise ValueError(f"Unsupported interval {interval!r}; use one of {', '.join(BARS_PER_DAY)}")
+    return _read(data_dir, symbol, interval, pd.Timedelta(days=1) / BARS_PER_DAY[interval])
+
+
+def load_minutes(data_dir: str | Path, symbol: str) -> pd.DataFrame:
+    """1-minute OHLCV, checked like :func:`load_bars`."""
+    return _read(data_dir, symbol, "1m", pd.Timedelta(minutes=1))
+
+
+def _read(data_dir: str | Path, symbol: str, interval: str, step: pd.Timedelta) -> pd.DataFrame:
     path = find_files(data_dir).get(symbol.upper(), {}).get(interval)
     if path is None:
         raise FileNotFoundError(f"No {interval} file for {symbol} under {data_dir}")
@@ -55,8 +63,8 @@ def load_bars(data_dir: str | Path, symbol: str, interval: str) -> pd.DataFrame:
         raise ValueError(f"{path.name}: {int(bars.index.duplicated().sum())} duplicate bars")
     # A shift by one row must always be a shift by one bar.
     steps = bars.index.to_series().diff().dropna()
-    if (steps != BAR_DELTA[interval]).any():
-        raise ValueError(f"{path.name}: {int((steps != BAR_DELTA[interval]).sum())} gaps in the {interval} bars")
+    if (steps != step).any():
+        raise ValueError(f"{path.name}: {int((steps != step).sum())} gaps in the {interval} bars")
     prices = bars[["open", "high", "low", "close"]].to_numpy()
     if not np.isfinite(bars.to_numpy()).all() or (prices <= 0).any():
         raise ValueError(f"{path.name}: missing values or non-positive prices")

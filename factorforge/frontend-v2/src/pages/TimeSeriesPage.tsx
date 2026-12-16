@@ -13,7 +13,7 @@ import {
   updateSystemConfig,
 } from '@/services/api';
 import type { TimeSeriesConfig, TimeSeriesSummary, TimeSeriesTask } from '@/services/api';
-import { TIME_SERIES_LOAD_EVENT } from '@/utils/timeSeries';
+import { INTERVALS, TIME_SERIES_LOAD_EVENT, holdingTime } from '@/utils/timeSeries';
 import type { TimeSeriesPreset } from '@/utils/timeSeries';
 
 const EXAMPLES = [
@@ -21,6 +21,15 @@ const EXAMPLES = [
   'momentum_24 = $close / DELAY($close, 24) - 1',
   'volume_shock = TS_ZSCORE($volume, 48) * SIGN($return)',
   'range_position_48 = ($close - TS_MIN($low, 48)) / (TS_MAX($high, 48) - TS_MIN($low, 48) + 1e-12)',
+].join('\n');
+
+const MINUTE_EXAMPLES = [
+  'intrabar_volatility = TS_MEAN(M_STD($return), 24)',
+  'intrabar_skew = TS_MEAN(M_SKEW($return), 24)',
+  'up_volume_share = TS_MEAN(M_SUM($volume * ($return > 0)) / (M_SUM($volume) + 1e-12), 24)',
+  'vwap_gap = $close / (M_SUM($close * $volume) / (M_SUM($volume) + 1e-12)) - 1',
+  'late_volume_share = TS_MEAN(M_SUM($volume * ($progress > 0.75)) / (M_SUM($volume) + 1e-12), 24)',
+  'price_volume_corr = TS_MEAN(M_CORR($close, $volume), 24)',
 ].join('\n');
 
 const percent = (value?: number | null) => (value == null ? '--' : `${(value * 100).toFixed(2)}%`);
@@ -139,7 +148,6 @@ export const TimeSeriesPage: React.FC<{ isActive: boolean }> = ({ isActive }) =>
 
   const result = task?.status === 'completed' ? task.result : null;
   const metrics = result?.metrics;
-  const barHours = interval === '1h' ? 1 : 0.5;
   const losingValidation = metrics?.validation_trials.every((trial) => (trial.sharpe_ratio ?? 0) <= 0);
   const rows: Array<[string, (s: TimeSeriesSummary) => string]> = [
     [t('年化净收益', 'Annualized net return'), (s) => percent(s.annualized_net_return)],
@@ -175,8 +183,8 @@ export const TimeSeriesPage: React.FC<{ isActive: boolean }> = ({ isActive }) =>
             </div>
             {config && !Object.keys(config.symbols).length && (
               <p className="mt-1 text-xs text-amber-600">
-                {t('目录中没有找到数据。文件名需形如 btc_usdt_perp_1h_*.csv 或 btc_usdt_perp_30m_*.csv。',
-                  'No data found. Files must be named like btc_usdt_perp_1h_*.csv or btc_usdt_perp_30m_*.csv.')}
+                {t('目录中没有找到数据。文件名需形如 btc_usdt_perp_1h_*.csv，频率可为 30m、1h、4h、1d，分钟因子另需 1m。',
+                  'No data found. Files must be named like btc_usdt_perp_1h_*.csv (30m, 1h, 4h or 1d; minute factors also need 1m).')}
               </p>
             )}
           </div>
@@ -189,12 +197,12 @@ export const TimeSeriesPage: React.FC<{ isActive: boolean }> = ({ isActive }) =>
             </label>
             <label className="text-sm">{t('K 线频率', 'Bar interval')}
               <select className={`${inputClass} mt-1`} value={interval} onChange={(e) => setInterval_(e.target.value)}>
-                {intervals.map((value) => <option key={value} value={value}>{value === '1h' ? t('1 小时', '1 hour') : t('30 分钟', '30 minutes')}</option>)}
+                {intervals.map((value) => <option key={value} value={value}>{INTERVALS[value]?.[zh ? 'zh' : 'en'] ?? value}</option>)}
               </select>
             </label>
             <label className="text-sm">{t('持有 K 线数', 'Bars held')}
               <input type="number" min={1} max={336} className={`${inputClass} mt-1`} value={horizon} onChange={(e) => setHorizon(Number(e.target.value))} />
-              <span className="text-xs text-muted-foreground">≈ {horizon * barHours} {t('小时', 'hours')}</span>
+              <span className="text-xs text-muted-foreground">{holdingTime(horizon, interval, zh)}</span>
             </label>
             <label className="text-sm">{t('方向', 'Direction')}
               <select className={`${inputClass} mt-1`} value={mode} onChange={(e) => setMode(e.target.value as 'long' | 'long_short')}>
@@ -227,15 +235,25 @@ export const TimeSeriesPage: React.FC<{ isActive: boolean }> = ({ isActive }) =>
           <div>
             <div className="mb-1 flex items-center justify-between">
               <label className="text-sm font-medium" htmlFor="ts-formulas">{t('因子公式（每行一个：名称 = 公式）', 'Factor formulas (one per line: name = formula)')}</label>
+              <div className="flex flex-wrap justify-end gap-2">
+              <Button variant="outline" className="shrink-0 whitespace-nowrap" disabled={!config?.minuteSymbols.includes(symbol)}
+                title={t('需要 1 分钟数据', 'Needs 1-minute data')} onClick={() => setFormulas(MINUTE_EXAMPLES)}>
+                {t('载入分钟因子示例', 'Load minute examples')}
+              </Button>
               <Button variant="outline" className="shrink-0 whitespace-nowrap" disabled={!config?.libraryFormulas.length}
                 onClick={() => setFormulas(config!.libraryFormulas.map((f) => `${f.name} = ${f.expression}`).join('\n'))}>
                 {t('载入因子库可用公式', 'Load usable library formulas')} ({config?.libraryFormulas.length ?? 0})
               </Button>
+              </div>
             </div>
             <Textarea id="ts-formulas" className="font-mono text-xs" rows={7} value={formulas} onChange={(e) => setFormulas(e.target.value)} />
             <p className="mt-1 text-xs text-muted-foreground">
               {t('可用字段：$open、$high、$low、$close、$volume、$return。窗口按 K 线根数计算，因子库里的 20 日在这里是 20 根 K 线。RANK、ZSCORE 等多币种比较函数不可用。',
                 'Fields: $open, $high, $low, $close, $volume, $return. Windows count bars, so a 20-day library window means 20 bars here. Cross-asset functions such as RANK and ZSCORE are not available.')}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {t('用分钟数据构造因子：M_SUM、M_MEAN、M_STD、M_SKEW、M_KURT、M_MAX、M_MIN、M_FIRST、M_LAST、M_CORR 把每根 K 线内部的 1 分钟数据汇总成一个数，再按普通字段使用，例如 TS_MEAN(M_STD($return), 24)。括号内的字段是分钟值，$progress 是该分钟在 K 线内的位置（0 到 1）。',
+                'Factors from minute data: M_SUM, M_MEAN, M_STD, M_SKEW, M_KURT, M_MAX, M_MIN, M_FIRST, M_LAST and M_CORR reduce the 1-minute bars inside each bar to one number, e.g. TS_MEAN(M_STD($return), 24). Fields inside them are minute values; $progress is the position within the bar (0 to 1).')}
             </p>
           </div>
 
