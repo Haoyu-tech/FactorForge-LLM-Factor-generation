@@ -1,7 +1,9 @@
 """Formula factors on one asset's bars."""
 from __future__ import annotations
 
+import logging
 import re
+from contextlib import contextmanager
 
 import numpy as np
 import pandas as pd
@@ -28,6 +30,20 @@ def formula_problem(expression: str) -> str | None:
     return None
 
 
+@contextmanager
+def _calculator_errors():
+    """Collect what the calculator logs; it returns None without saying why."""
+    messages: list[str] = []
+    handler = logging.Handler(logging.WARNING)
+    handler.emit = lambda record: messages.append(record.getMessage())
+    logger = logging.getLogger("quantaalpha.backtest.custom_factor_calculator")
+    logger.addHandler(handler)
+    try:
+        yield messages
+    finally:
+        logger.removeHandler(handler)
+
+
 def _evaluate(bars: pd.DataFrame, name: str, expression: str) -> pd.Series | None:
     from quantaalpha.backtest.custom_factor_calculator import CustomFactorCalculator
 
@@ -35,6 +51,8 @@ def _evaluate(bars: pd.DataFrame, name: str, expression: str) -> pd.Series | Non
     frame.index = pd.MultiIndex.from_arrays(
         [bars.index, np.full(len(bars), "ASSET")], names=["datetime", "instrument"],
     )
+    # The parser rejects a negative first term of an argument, as in MAX(x, -4).
+    expression = re.sub(r",\s*-", ",0-", expression)
     result = CustomFactorCalculator(data_df=frame).calculate_factor(name, expression)
     if result is None:
         return None
@@ -61,9 +79,11 @@ def compute_factors(bars: pd.DataFrame, formulas: list[dict]) -> tuple[pd.DataFr
         if problem is None and uses_future_bars(bars, name, expression):
             problem = "the formula uses future bars"
         if problem is None:
-            result = _evaluate(bars, name, expression)
+            with _calculator_errors() as errors:
+                result = _evaluate(bars, name, expression)
             if result is None:
-                problem = "the formula could not be computed"
+                detail = errors[-1].split("]: ", 1)[-1].strip()[:150] if errors else ""
+                problem = "the formula could not be computed" + (f": {detail}" if detail else "")
             elif result.notna().mean() < 0.5 or result.nunique() < 2:
                 problem = "mostly empty or constant"
             else:
