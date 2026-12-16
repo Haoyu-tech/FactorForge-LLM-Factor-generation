@@ -28,6 +28,18 @@ def test_mining_fields_are_the_columns_of_the_mining_data_file(tmp_path):
     assert mining_fields(tmp_path) == ("$open", "$close", "$factor", "$return", "$roa_q")
 
 
+@pytest.mark.parametrize("hdf_format", ["fixed", "table"])
+def test_mining_fields_when_the_first_row_is_not_the_first_instrument(tmp_path, hdf_format):
+    # The oldest instrument need not sort first: BTCUSDT predates AAVEUSDT.
+    index = pd.MultiIndex.from_tuples(
+        [("2020-01-01", "BTCUSDT"), ("2020-01-02", "AAVEUSDT"), ("2020-01-02", "BTCUSDT")],
+        names=["datetime", "instrument"],
+    )
+    frame = pd.DataFrame(1.0, index=index, columns=["$open", "$close", "$funding_rate"])
+    frame.to_hdf(tmp_path / "daily_pv.h5", key="data", format=hdf_format)
+    assert mining_fields(tmp_path) == ("$open", "$close", "$funding_rate")
+
+
 def test_without_a_mining_data_file_only_the_price_fields_are_known(tmp_path):
     assert mining_fields(tmp_path) == ("$open", "$close", "$high", "$low", "$volume", "$return")
 

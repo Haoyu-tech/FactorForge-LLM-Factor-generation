@@ -28,7 +28,13 @@ def _default_folders() -> list[Path]:
 
 @lru_cache(maxsize=8)
 def _columns(path: str, modified: float) -> tuple[str, ...]:
-    return tuple(str(c) for c in pd.read_hdf(path, key="data", start=0, stop=1).columns)
+    # Read the column axis alone. read_hdf(start=0, stop=1) slices the MultiIndex
+    # levels with the rows, and pandas rejects the result unless the first row's
+    # instrument is the first one in the level.
+    with pd.HDFStore(path, mode="r") as store:
+        storer = store.get_storer("data")
+        columns = store.select("data", stop=0).columns if storer.is_table else storer.read_index("axis0")
+    return tuple(str(c) for c in columns)
 
 
 def mining_fields(folder: str | os.PathLike | None = None) -> tuple[str, ...]:
