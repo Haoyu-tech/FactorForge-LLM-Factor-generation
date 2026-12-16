@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 from quantaalpha.timeseries import library, mining
+from quantaalpha.timeseries.factors import compute_factors
 
 CONFIG = {"symbol": "BTCUSDT", "interval": "1h", "direction": "reversal", "rounds": 2, "factorsPerRound": 2,
           "horizon": 1, "mode": "long_short", "costBps": 0.0,
@@ -119,3 +120,16 @@ def test_a_good_round_resets_the_failure_count(tmp_path):
 def test_a_reply_inside_a_code_fence_is_read():
     hypothesis, factors = mining.parse_reply("```json\n" + _reply("$close", "$open", "$low") + "\n```", 2)
     assert hypothesis == "h" and [f["expression"] for f in factors] == ["$close", "$open"]
+
+
+def test_negative_arguments_work_but_negative_lags_do_not():
+    bars = _bars()
+    values, skipped = compute_factors(bars, [
+        {"name": "clipped", "expression": "MIN(MAX($return * 1000, -4), 4)"},
+        {"name": "future", "expression": "DELAY($close, -1)"},
+        {"name": "broken", "expression": "NOSUCH($close, 3)"}])
+    expected = (bars["close"].pct_change() * 1000).clip(-4, 4)
+    np.testing.assert_allclose(values["clipped"].iloc[1:], expected.iloc[1:], rtol=1e-6)
+    reasons = {s["name"]: s["reason"] for s in skipped}
+    assert set(reasons) == {"future", "broken"}
+    assert "NOSUCH" in reasons["broken"]
