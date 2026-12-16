@@ -13,6 +13,8 @@ import {
   updateSystemConfig,
 } from '@/services/api';
 import type { TimeSeriesConfig, TimeSeriesSummary, TimeSeriesTask } from '@/services/api';
+import { TIME_SERIES_LOAD_EVENT } from '@/utils/timeSeries';
+import type { TimeSeriesPreset } from '@/utils/timeSeries';
 
 const EXAMPLES = [
   'reversal_4 = -1 * ($close / DELAY($close, 4) - 1)',
@@ -69,6 +71,22 @@ export const TimeSeriesPage: React.FC<{ isActive: boolean }> = ({ isActive }) =>
   useEffect(() => {
     if (isActive) loadConfig().catch(fail);
   }, [isActive]);
+
+  useEffect(() => {
+    const load = (event: Event) => {
+      const preset = (event as CustomEvent<TimeSeriesPreset>).detail;
+      setSymbol(preset.symbol);
+      setInterval_(preset.interval);
+      setHorizon(preset.horizon);
+      setMode(preset.mode);
+      setCostBps(preset.costBps);
+      setSegments(preset.segments);
+      setFormulas(preset.formulas.map((f) => `${f.name} = ${f.expression}`).join('\n'));
+      window.scrollTo({ top: 0 });
+    };
+    window.addEventListener(TIME_SERIES_LOAD_EVENT, load);
+    return () => window.removeEventListener(TIME_SERIES_LOAD_EVENT, load);
+  }, []);
 
   const running = task?.status === 'running';
   useEffect(() => {

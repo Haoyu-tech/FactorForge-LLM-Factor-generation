@@ -741,6 +741,53 @@ export interface TimeSeriesTask {
   };
 }
 
+export interface TimeSeriesMiningParams extends Omit<TimeSeriesParams, 'refitMonths' | 'formulas'> {
+  direction: string;
+  rounds: number;
+  factorsPerRound: number;
+}
+
+export interface MinedTimeSeriesFactor extends TimeSeriesFormula {
+  train_ic: TimeSeriesIc;
+  valid_ic: TimeSeriesIc;
+  valid: TimeSeriesSummary;
+  admitted: boolean;
+  reasons: string[];
+  horizon: number;
+  mode: 'long' | 'long_short';
+  cost_bps: number;
+}
+
+export interface TimeSeriesMiningTask {
+  taskId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  message: string | null;
+  tokens?: number;
+  result: null | {
+    config: TimeSeriesMiningParams;
+    rounds: Array<{
+      round: number;
+      hypothesis: string;
+      names: string[];
+      skipped: Array<TimeSeriesFormula & { reason: string }>;
+      error: string | null;
+    }>;
+  };
+}
+
+export async function startTimeSeriesMining(params: TimeSeriesMiningParams) {
+  return request<{ task: TimeSeriesMiningTask }>('/api/v1/timeseries/mining/start', { method: 'POST', body: JSON.stringify(params) });
+}
+
+export async function getLatestTimeSeriesMining() {
+  return request<{ task: TimeSeriesMiningTask | null }>('/api/v1/timeseries/mining/latest');
+}
+
+export async function getTimeSeriesLibrary(symbol: string, interval: string) {
+  return request<{ factors: MinedTimeSeriesFactor[]; trials: number; criticalT: number }>(
+    `/api/v1/timeseries/library?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}`);
+}
+
 export async function getTimeSeriesConfig() {
   return request<TimeSeriesConfig>('/api/v1/timeseries/config');
 }

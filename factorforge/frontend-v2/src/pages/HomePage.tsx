@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowUpRight, BrainCircuit, BarChart3, Database, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
 import { ChatInput } from '@/components/ChatInput';
+import { TimeSeriesMiningPanel } from '@/components/TimeSeriesMiningPanel';
 import { Layout } from '@/components/layout/Layout';
 import type { PageId } from '@/components/layout/Layout';
 import { useTaskContext } from '@/context/TaskContext';
@@ -17,6 +18,21 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
   const { language } = useLanguage();
   const isZh = language === 'zh';
   const timing = useRunTiming(task);
+  const [miningKind, setMiningKind] = useState<'cross' | 'series'>(() => {
+    try {
+      return localStorage.getItem('factorforge_mining_kind') === 'series' ? 'series' : 'cross';
+    } catch {
+      return 'cross';
+    }
+  });
+  const chooseKind = (kind: 'cross' | 'series') => {
+    setMiningKind(kind);
+    try {
+      localStorage.setItem('factorforge_mining_kind', kind);
+    } catch {
+      // Not remembering the choice is harmless.
+    }
+  };
   const round = task ? displayRound(task.progress, task.status) : null;
   const [systemInfo, setSystemInfo] = useState({
     train: '1987-01-01 ～ 2004-12-31',
@@ -65,6 +81,14 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
 
   return (
     <Layout currentPage="home" onNavigate={onNavigate || (() => {})} showNavigation={!!onNavigate}>
+      <div className="mb-4 inline-flex rounded-xl border border-slate-200 bg-white p-1 text-sm" role="group" aria-label={isZh ? '挖掘方式' : 'Mining type'} data-no-translate>
+        {([['cross', isZh ? '横截面挖掘（多标的）' : 'Cross-section (many assets)'], ['series', isZh ? '时序挖掘（BTC / ETH）' : 'Time series (BTC / ETH)']] as const).map(([kind, label]) => (
+          <button key={kind} type="button" aria-pressed={miningKind === kind} onClick={() => chooseKind(kind)}
+            className={`rounded-lg px-4 py-2 font-medium ${miningKind === kind ? 'bg-emerald-700 text-white' : 'text-slate-600 hover:bg-slate-50'}`}>{label}</button>
+        ))}
+      </div>
+      {miningKind === 'series' && <TimeSeriesMiningPanel onOpenBacktest={() => onNavigate?.('timeseries')} />}
+      {miningKind === 'cross' && <>
       <section className="animate-fade-in-up pb-10 pt-5">
         <div className="grid items-center gap-10 lg:grid-cols-[1.18fr_.82fr] lg:gap-16">
           <div>
@@ -206,6 +230,7 @@ export const HomePage: React.FC<HomePageProps> = ({ onNavigate }) => {
       </section>
 
       <ChatInput onSubmit={startMining} onStop={stopMining} isRunning={task?.status === 'running'} startError={miningStartError} />
+      </>}
     </Layout>
   );
 };

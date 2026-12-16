@@ -2608,7 +2608,7 @@ def _restored_backtest_config(saved: Dict[str, Any]) -> Dict[str, Any]:
 
 from quantaalpha.timeseries.api import create_router as _timeseries_router  # noqa: E402
 
-app.include_router(_timeseries_router(PROJECT_ROOT, _load_dotenv_dict))
+app.include_router(_timeseries_router(PROJECT_ROOT, _load_dotenv_dict, _apply_llm_backend_env))
 
 
 @app.get("/api/v1/backtest/latest", response_model=ApiResponse)

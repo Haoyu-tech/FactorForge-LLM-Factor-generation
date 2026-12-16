@@ -33,6 +33,17 @@ def forward_returns(bars: pd.DataFrame, horizon: int) -> pd.Series:
     return bars["open"].shift(-1 - horizon) / bars["open"].shift(-1) - 1.0
 
 
+def funding_per_bar(index: pd.DatetimeIndex, daily: pd.Series | None, per_day: int) -> pd.Series:
+    """Funding paid by a long position decided at each bar.
+
+    That position is held during the next bar; a day's total is spread evenly over its bars.
+    """
+    if daily is None:
+        return pd.Series(0.0, index=index)
+    held = (index + (index[1] - index[0])).normalize()
+    return pd.Series(daily.reindex(held).to_numpy() / per_day, index=index).fillna(0.0)
+
+
 def normalize(factors: pd.DataFrame, window: int) -> pd.DataFrame:
     """Trailing z-score, so no value depends on later bars."""
     rolling = factors.rolling(window, min_periods=max(2, window // 4))
@@ -148,11 +159,7 @@ def run(bars: pd.DataFrame, factors: pd.DataFrame, *, interval: str, segments: d
     index, per_day = bars.index, BARS_PER_DAY[interval]
     x = normalize(factors, NORMALIZE_DAYS * per_day)
     y, returns = forward_returns(bars, horizon), bar_returns(bars)
-    funding = pd.Series(0.0, index=index)
-    if daily_funding is not None:
-        # The position decided at bar t is held during bar t+1; spread that day's funding over its bars.
-        held = (index + (index[1] - index[0])).normalize()
-        funding = pd.Series(daily_funding.reindex(held).to_numpy() / per_day, index=index).fillna(0.0)
+    funding = funding_per_bar(index, daily_funding, per_day)
     cost = cost_bps / 1e4
     train, valid, test = (_segment(index, segments[name]) for name in ("train", "valid", "test"))
     # The last bars have no later open to trade at.

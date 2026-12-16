@@ -88,3 +88,40 @@ def test_saving_a_windows_data_folder_twice_keeps_its_backslashes(tmp_path, monk
         assert module._load_dotenv_dict()["TIMESERIES_DATA_DIR"] == folder
     config = TestClient(module.app).get("/api/v1/timeseries/config").json()["data"]
     assert config["dataDir"] == r"E:\HFT\new"
+
+
+STUB_LLM = '''
+import json
+import quantaalpha.llm.client as client
+
+
+class APIBackend:
+    def build_messages_and_create_chat_completion(self, user, system, json_mode):
+        print("[LLM_USAGE] " + json.dumps({"prompt": 10, "completion": 5}), flush=True)
+        return json.dumps({"hypothesis": "h", "factors": [{"name": "a", "expression": "TS_MEAN($return, 6)"}]})
+
+
+client.APIBackend = APIBackend
+'''
+
+
+def test_mining_runs_through_the_api_and_fills_the_library(client, tmp_path, monkeypatch):
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    # Replace the LLM inside the child process only.
+    (stub / "sitecustomize.py").write_text(STUB_LLM)
+    import os
+    monkeypatch.setenv("PYTHONPATH", str(stub) + os.pathsep + os.environ["PYTHONPATH"])
+    body = {key: BODY[key] for key in ("symbol", "interval", "segments")} | {"direction": "d", "rounds": 1}
+    started = client.post("/api/v1/timeseries/mining/start", json=body)
+    assert started.status_code == 200, started.text
+    for _ in range(120):
+        task = client.get("/api/v1/timeseries/mining/latest").json()["data"]["task"]
+        if task["status"] != "running":
+            break
+        time.sleep(0.5)
+    assert task["status"] == "completed", task["message"]
+    assert task["tokens"] == 15 and task["result"]["rounds"][0]["names"] == ["a"]
+    data = client.get("/api/v1/timeseries/library", params={"symbol": "BTCUSDT", "interval": "1h"}).json()["data"]
+    assert [f["name"] for f in data["factors"]] == ["a"] and data["trials"] == 1
+    assert client.get("/api/v1/timeseries/library", params={"symbol": "../x", "interval": "1h"}).status_code == 400
