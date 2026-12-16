@@ -2584,6 +2584,27 @@ async def start_backtest(req: BacktestStartRequest):
     )
 
 
+def _restored_backtest_config(saved: Dict[str, Any]) -> Dict[str, Any]:
+    """Task config of a saved result, under the names a live task uses.
+
+    Result files record the model and portfolio side in ``metrics`` (daily runs)
+    or in snake_case ``config`` keys (Kelly runs). Without this mapping the UI
+    described a restored run with whatever its form had selected.
+    """
+    config = dict(saved.get("config") or {})
+    metrics = saved.get("metrics") or {}
+    market = config.get("market")
+    config.update({
+        "factorSource": saved.get("factor_source"),
+        "factorCount": saved.get("num_factors"),
+        "model": metrics.get("model") or metrics.get("model_type") or config.get("model_type"),
+        "portfolioMode": metrics.get("portfolio_mode") or config.get("portfolio_mode"),
+        "marketLabel": MARKET_LABELS.get(market, market),
+        "testRange": config.get("test_range"),
+    })
+    return config
+
+
 @app.get("/api/v1/backtest/latest", response_model=ApiResponse)
 async def latest_backtest():
     """Return the most recently created backtest so the UI can recover after refresh."""
@@ -2604,7 +2625,7 @@ async def latest_backtest():
         "taskId": f"saved-{result_path.stem}",
         "status": "completed",
         "type": "backtest",
-        "config": saved.get("config", {}),
+        "config": _restored_backtest_config(saved),
         "progress": {
             "phase": "completed", "currentRound": 1, "totalRounds": 1,
             "progress": 100, "message": "已恢复最近一次回测结果", "timestamp": created,
@@ -2823,7 +2844,10 @@ async def _run_backtest(task_id: str, req: BacktestStartRequest, config_path: st
             if start and end:
                 segments[segment] = [start, end]
         test_segment = segments.get("test")
+        task["config"]["market"] = market
+        task["config"]["marketLabel"] = MARKET_LABELS.get(market, market)
         if isinstance(test_segment, list) and len(test_segment) == 2:
+            task["config"]["testRange"] = f"{test_segment[0]} ~ {test_segment[1]}"
             effective_config.setdefault("data", {})["start_time"] = segments.get("train", test_segment)[0]
             effective_config.setdefault("data", {})["end_time"] = test_segment[1]
             effective_config.setdefault("backtest", {}).setdefault("backtest", {})["start_time"] = test_segment[0]

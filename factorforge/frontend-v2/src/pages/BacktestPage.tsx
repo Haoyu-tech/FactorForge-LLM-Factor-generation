@@ -1069,8 +1069,11 @@ export const BacktestPage: React.FC = () => {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs text-muted-foreground [&>div]:min-w-0 [&>div]:[overflow-wrap:anywhere]">
               <div>任务 ID: <span className="font-mono text-foreground">{task.taskId}</span></div>
               <div>开始时间: {new Date(task.createdAt).toLocaleTimeString()}</div>
-              <div>因子源: {task.config?.factorSource === 'kelly_jkp' ? 'WRDS Kelly 153' : task.config?.factorSource === 'kelly_llm' ? `WRDS Kelly 153 + LLM (${task.config?.factorCount ?? '--'})` : (task.config?.factorJson || selectedLibrary)}</div>
-              <div>方向: {task.config?.portfolioMode || portfolioMode} · 模型: {(task.config?.model || task.config?.kellyModel || kellyModel).toUpperCase()}</div>
+              <div>因子源: {task.config?.factorSource === 'kelly_jkp' ? 'WRDS Kelly 153' : task.config?.factorSource === 'kelly_llm' ? `WRDS Kelly 153 + LLM (${task.config?.factorCount ?? '--'})` : (task.config?.factorJson || (task.config?.factorSource === 'combined' ? 'Combined' : 'Custom'))}</div>
+              <div>方向: {task.config?.portfolioMode || '--'} · 模型: {(task.config?.model || task.config?.kellyModel || metrics.model || metrics.model_type || '--').toUpperCase()}</div>
+              {/* The run's own market and test period; the form above shows the next run's. */}
+              <div><span>市场：</span><span className="text-foreground">{task.config?.marketLabel || task.config?.market || '--'}</span></div>
+              <div><span>回测区间：</span><span className="text-foreground">{task.config?.testRange || '--'}</span></div>
             </div>
           </CardContent>
         </Card>

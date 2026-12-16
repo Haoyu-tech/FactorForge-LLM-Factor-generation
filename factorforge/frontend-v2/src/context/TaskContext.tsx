@@ -630,6 +630,7 @@ export const TaskProvider: React.FC<{ children: React.ReactNode }> = ({ children
           ? {
               ...prev,
               status: current.status,
+              config: current.config || prev.config,
               progress: current.progress || prev.progress,
               metrics:
                 current.metrics && Object.keys(current.metrics).length > 0
