@@ -52,3 +52,15 @@ Python 包名保留为 `quantaalpha`，以兼容原有代码。
 FactorForge 基于 [QuantaAlpha](https://github.com/QuantaAlpha/QuantaAlpha)（[arXiv:2602.07085](https://arxiv.org/abs/2602.07085)）扩展，保留其 Python 包名和 `pyproject.toml` 中的原作者信息，并使用 Qlib、RD-Agent、FastAPI、React、LightGBM 等组件。QuantaAlpha 的原始文档保留在 [QUANTAALPHA.md](QUANTAALPHA.md)（English: [QUANTAALPHA_EN.md](QUANTAALPHA_EN.md)），其 MIT 许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 研究结果仅供研究参考，不代表实盘交易表现。
+
+## Time-series backtest (BTC / ETH, 1h and 30m)
+
+The **Time Series** page forecasts one asset and goes long, short or flat; the other backtests compare many assets on each date. Set the bar data folder on the page (stored as `TIMESERIES_DATA_DIR`). It must contain files named `btc_usdt_perp_1h_*.csv` or `btc_usdt_perp_30m_*.csv`, with `timestamp` (bar open, ms UTC), `open`, `high`, `low`, `close` and `volume`. A Windows path works when the backend runs in WSL.
+
+- A signal forms at a bar's close and fills at the next open.
+- A ridge model on trailing z-scores is refitted every 3 months on earlier bars only. The trading threshold is chosen on the validation period.
+- Results include trading cost and, when the daily crypto Qlib store is built, funding (daily total spread over the day's bars).
+- Formulas may use `$open`, `$high`, `$low`, `$close`, `$volume` and `$return`. Windows count bars. Functions that compare assets, such as `RANK` and `ZSCORE`, are refused.
+
+Code: `quantaalpha/timeseries/`. Results: `data/results/timeseries/`.
+
