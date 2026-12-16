@@ -41,13 +41,14 @@ def _ordered(segments: dict) -> dict:
 
 class MineRequest(BaseModel):
     symbol: str = Field(..., pattern="^[A-Z0-9]{2,20}USDT$")
-    interval: str = Field("1h", pattern="^(30m|1h)$")
+    interval: str = Field("1h", pattern="^(30m|1h|4h|1d)$")
     direction: str = Field(..., min_length=1, max_length=4000)
     rounds: int = Field(3, ge=1, le=20)
     factorsPerRound: int = Field(3, ge=1, le=5)
     horizon: int = Field(24, ge=1, le=336)
     mode: str = Field("long_short", pattern="^(long|long_short)$")
     costBps: float = Field(5.0, ge=0, le=100)
+    useMinutes: bool = False
     segments: dict[str, tuple[date, date]]
 
     _periods = field_validator("segments")(_ordered)
@@ -55,7 +56,7 @@ class MineRequest(BaseModel):
 
 class StartRequest(BaseModel):
     symbol: str = Field(..., pattern="^[A-Z0-9]{2,20}USDT$")
-    interval: str = Field("1h", pattern="^(30m|1h)$")
+    interval: str = Field("1h", pattern="^(30m|1h|4h|1d)$")
     formulas: list[Formula] = Field(..., min_length=1, max_length=MAX_FORMULAS)
     horizon: int = Field(4, ge=1, le=336, description="Holding period in bars")
     mode: str = Field("long_short", pattern="^(long|long_short)$")
@@ -178,6 +179,7 @@ def create_router(project_root: Path, load_env: Callable[[], dict[str, str]],
         return reply({
             "dataDir": folder,
             "symbols": {symbol: [i for i in BARS_PER_DAY if i in found] for symbol, found in files.items()},
+            "minuteSymbols": [symbol for symbol, found in files.items() if "1m" in found],
             "libraryFormulas": formulas[:MAX_FORMULAS],
         })
 
@@ -191,6 +193,8 @@ def create_router(project_root: Path, load_env: Callable[[], dict[str, str]],
         files = await asyncio.to_thread(find_files, folder)
         if request.interval not in files.get(request.symbol, {}):
             raise HTTPException(status_code=400, detail=f"数据目录中没有 {request.symbol} 的 {request.interval} 数据")
+        if getattr(request, "useMinutes", False) and "1m" not in files[request.symbol]:
+            raise HTTPException(status_code=400, detail=f"数据目录中没有 {request.symbol} 的 1 分钟数据")
         # A second request may have started while the folder was being read.
         if any(task["status"] == "running" for task in tasks.values()):
             raise HTTPException(status_code=409, detail="已有任务在运行，请等待完成或先停止")

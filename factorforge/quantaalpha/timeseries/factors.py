@@ -8,6 +8,8 @@ from contextlib import contextmanager
 import numpy as np
 import pandas as pd
 
+from quantaalpha.timeseries import minute
+
 FIELDS = ("$open", "$high", "$low", "$close", "$volume", "$return")
 # These compare instruments on one date. With a single asset they are constant or undefined.
 CROSS_SECTIONAL = ("RANK", "MEAN", "STD", "SKEW", "KURT", "MEDIAN", "ZSCORE", "SCALE")
@@ -18,8 +20,12 @@ CHECK_BARS, CUT_BARS = 4000, 500
 
 def formula_problem(expression: str) -> str | None:
     """Why a formula cannot run on a single asset's OHLCV bars, or None."""
-    fields = _FIELD.findall(expression)
-    if not fields:
+    try:
+        expression, calls = minute.extract(expression)
+    except ValueError as exc:
+        return str(exc)
+    fields = [field for field in _FIELD.findall(expression) if not field.startswith(minute.PLACEHOLDER)]
+    if not fields and not calls:
         return "no $field in the formula"
     unknown = sorted(set(fields) - set(FIELDS))
     if unknown:
@@ -70,17 +76,24 @@ def uses_future_bars(bars: pd.DataFrame, name: str, expression: str) -> bool:
     return not np.allclose(full.iloc[:cut], past, rtol=1e-6, atol=1e-9, equal_nan=True)
 
 
-def compute_factors(bars: pd.DataFrame, formulas: list[dict]) -> tuple[pd.DataFrame, list[dict]]:
+def compute_factors(bars: pd.DataFrame, formulas: list[dict],
+                    minutes: minute.Minutes | None = None) -> tuple[pd.DataFrame, list[dict]]:
     """Factor values (known at each bar's close) and the formulas that were skipped."""
     values, skipped = {}, []
     for item in formulas:
         name, expression = item["name"], item["expression"]
-        problem = formula_problem(expression)
-        if problem is None and uses_future_bars(bars, name, expression):
+        problem, frame = formula_problem(expression), bars
+        if problem is None:
+            expression, calls = minute.extract(expression)
+            if calls and minutes is None:
+                problem = "minute functions need 1-minute data"
+            elif calls:
+                frame = minutes.add_fields(bars, calls)
+        if problem is None and uses_future_bars(frame, name, expression):
             problem = "the formula uses future bars"
         if problem is None:
             with _calculator_errors() as errors:
-                result = _evaluate(bars, name, expression)
+                result = _evaluate(frame, name, expression)
             if result is None:
                 detail = errors[-1].split("]: ", 1)[-1].strip()[:150] if errors else ""
                 problem = "the formula could not be computed" + (f": {detail}" if detail else "")
@@ -89,6 +102,6 @@ def compute_factors(bars: pd.DataFrame, formulas: list[dict]) -> tuple[pd.DataFr
             else:
                 values[name] = result
         if problem is not None:
-            skipped.append({"name": name, "expression": expression, "reason": problem})
+            skipped.append({"name": name, "expression": item["expression"], "reason": problem})
         print(f"factor {name}: {problem or 'ok'}", flush=True)
     return pd.DataFrame(values, index=bars.index), skipped

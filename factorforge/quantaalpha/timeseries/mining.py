@@ -22,6 +22,7 @@ import pandas as pd
 from quantaalpha.timeseries import backtest, library
 from quantaalpha.timeseries.data import BARS_PER_DAY, load_bars, load_daily_funding
 from quantaalpha.timeseries.factors import compute_factors
+from quantaalpha.timeseries.minute import Minutes
 
 MAX_FAILED_ROUNDS = 3
 FORMULA_TIMEOUT_SECONDS = 120
@@ -48,9 +49,27 @@ How a factor is judged:
 - low correlation with factors already admitted.
 - the significance bar rises with every factor tried, so propose a few well-motivated ideas, not variations.
 
-Reply with one JSON object and nothing else:
+<minute>Reply with one JSON object and nothing else:
 {"hypothesis": "the market mechanism, in the language of the research direction",
  "factors": [{"name": "Short_Identifier", "expression": "formula", "rationale": "one sentence"}]}"""
+
+
+MINUTE_PROMPT = """You also have the 1-minute bars inside every bar. A minute function reduces them to one number per bar:
+  M_SUM(e) M_MEAN(e) M_STD(e) M_SKEW(e) M_KURT(e) M_MAX(e) M_MIN(e) M_FIRST(e) M_LAST(e) M_CORR(e1,e2)
+Inside it, $open $high $low $close $volume $return are MINUTE values and $progress runs from 0 to 1 through the bar.
+Only + - * / comparisons, && ||, ABS SIGN LOG SQRT MAX(x,y) MIN(x,y) work there: no windows, no ?: and no nesting.
+Select minutes by multiplying with a condition. Outside, use the result like any bar field. Examples:
+  TS_MEAN(M_STD($return), 24)                                              average intrabar volatility
+  M_SUM($volume * ($return > 0)) / (M_SUM($volume) + 1e-12)                share of volume in rising minutes
+  M_SUM($volume * ($progress > 0.75)) / (M_SUM($volume) + 1e-12)           volume arriving late in the bar
+  $close / (M_SUM($close * $volume) / (M_SUM($volume) + 1e-12)) - 1        close against the bar's VWAP
+Every factor you propose must use at least one minute function; they hold what the bar's OHLCV does not.
+
+"""
+
+
+def system_prompt(use_minutes: bool) -> str:
+    return SYSTEM_PROMPT.replace("<minute>", MINUTE_PROMPT if use_minutes else "")
 
 
 def build_prompt(config: dict, history: list[dict], failures: list[str]) -> str:
@@ -154,7 +173,8 @@ def score(bars: pd.DataFrame, values: pd.Series, config: dict, funding: pd.Serie
 
 
 def mine(config: dict, bars: pd.DataFrame, folder: Path, ask: Callable[[str, str], str],
-         daily_funding: pd.Series | None = None, report: Callable[[dict], None] = lambda _: None) -> dict:
+         daily_funding: pd.Series | None = None, minutes: Minutes | None = None,
+         report: Callable[[dict], None] = lambda _: None) -> dict:
     # Nothing below this line can reach the test period.
     bars = bars[bars.index < pd.Timestamp(config["segments"]["valid"][1]) + pd.Timedelta(days=1)]
     funding = backtest.funding_per_bar(bars.index, daily_funding, BARS_PER_DAY[config["interval"]])
@@ -163,7 +183,7 @@ def mine(config: dict, bars: pd.DataFrame, folder: Path, ask: Callable[[str, str
     known = {"".join(f["expression"].split()) for f in factors}
     kept = {}
     if any(f["admitted"] for f in factors):
-        kept = dict(compute_factors(bars, [f for f in factors if f["admitted"]])[0].items())
+        kept = dict(compute_factors(bars, [f for f in factors if f["admitted"]], minutes)[0].items())
     result = {"config": config, "finished": False, "rounds": [], "trials": len(factors),
               "critical_t": library.critical_t(len(factors)), "funding_included": daily_funding is not None}
     failures: list[str] = []
@@ -176,7 +196,7 @@ def mine(config: dict, bars: pd.DataFrame, folder: Path, ask: Callable[[str, str
         scored = []
         try:
             entry["hypothesis"], proposals = parse_reply(
-                ask(SYSTEM_PROMPT, build_prompt(config, factors, failures)), config["factorsPerRound"])
+                ask(system_prompt(bool(config.get("useMinutes"))), build_prompt(config, factors, failures)), config["factorsPerRound"])
         except Exception as exc:  # noqa: BLE001 - counted below; three in a row stop the run
             entry["error"], proposals = str(exc)[-500:], []
         for proposal in proposals:
@@ -186,7 +206,7 @@ def mine(config: dict, bars: pd.DataFrame, folder: Path, ask: Callable[[str, str
                 continue
             try:
                 with _time_limit(FORMULA_TIMEOUT_SECONDS):
-                    values, skipped = compute_factors(bars, [proposal])
+                    values, skipped = compute_factors(bars, [proposal], minutes)
                 if skipped:
                     entry["skipped"].append({**proposal, "reason": skipped[0]["reason"]})
                     continue
@@ -254,7 +274,8 @@ def main() -> None:
         os.replace(partial, args.output)
 
     bars = load_bars(config["dataDir"], config["symbol"], config["interval"])
-    mine(config, bars, folder, _llm(), load_daily_funding(store, config["symbol"]), report)
+    mine(config, bars, folder, _llm(), load_daily_funding(store, config["symbol"]),
+         Minutes(config["dataDir"], config["symbol"]), report)
 
 
 if __name__ == "__main__":

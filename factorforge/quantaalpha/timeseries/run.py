@@ -11,6 +11,7 @@ from pathlib import Path
 from quantaalpha.timeseries import backtest
 from quantaalpha.timeseries.data import load_bars, load_daily_funding
 from quantaalpha.timeseries.factors import compute_factors
+from quantaalpha.timeseries.minute import Minutes
 
 
 def execute(config: dict) -> dict:
@@ -20,7 +21,7 @@ def execute(config: dict) -> dict:
     segments = config["segments"]
     if bars.index[0] > datetime.fromisoformat(segments["test"][0]):
         raise ValueError(f"The bars start at {bars.index[0]}, after the test period begins")
-    factors, skipped = compute_factors(bars, config["formulas"])
+    factors, skipped = compute_factors(bars, config["formulas"], Minutes(config["dataDir"], config["symbol"]))
     if factors.empty:
         raise ValueError("No usable formula: " + "; ".join(f"{s['name']}: {s['reason']}" for s in skipped))
     funding = load_daily_funding(config.get("fundingStore"), config["symbol"])
