@@ -182,6 +182,7 @@ class SystemConfigUpdate(BaseModel):
     CN_EXCLUDE_BSE: Optional[bool] = None
     CN_NEW_STOCK_MIN_TRADING_DAYS: Optional[int] = Field(None, ge=0, le=2000)
     CRYPTO_QLIB_DATA_DIR: Optional[str] = None
+    TIMESERIES_DATA_DIR: Optional[str] = None
     CRYPTO_MAX_SYMBOLS: Optional[int] = Field(None, ge=10, le=300)
     CRYPTO_MIN_LISTING_DAYS: Optional[int] = Field(None, ge=0, le=3650)
     TRAIN_START_DATE: Optional[str] = None
@@ -2605,6 +2606,11 @@ def _restored_backtest_config(saved: Dict[str, Any]) -> Dict[str, Any]:
     return config
 
 
+from quantaalpha.timeseries.api import create_router as _timeseries_router  # noqa: E402
+
+app.include_router(_timeseries_router(PROJECT_ROOT, _load_dotenv_dict))
+
+
 @app.get("/api/v1/backtest/latest", response_model=ApiResponse)
 async def latest_backtest():
     """Return the most recently created backtest so the UI can recover after refresh."""
@@ -3626,7 +3632,8 @@ async def update_system_config(update: SystemConfigUpdate):
         pattern = rf"^{re.escape(key)}\s*=.*$"
         serialized = str(val).lower() if isinstance(val, bool) else str(val)
         replacement = f"{key}={shlex.quote(serialized)}"
-        new_content, n = re.subn(pattern, replacement, content, flags=re.MULTILINE)
+        # A callable, so the backslashes of a Windows path are not read as escapes.
+        new_content, n = re.subn(pattern, lambda _: replacement, content, flags=re.MULTILINE)
         if n > 0:
             content = new_content
         else:

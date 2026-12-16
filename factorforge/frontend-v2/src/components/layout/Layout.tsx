@@ -1,9 +1,9 @@
 import React from 'react';
-import { Sigma, Database, BarChart3, History, Settings as SettingsIcon, Languages, Sparkles } from 'lucide-react';
+import { Activity, Sigma, Database, BarChart3, History, Settings as SettingsIcon, Languages, Sparkles } from 'lucide-react';
 import { useTaskContext } from '@/context/TaskContext';
 import { useLanguage } from '@/context/LanguageContext';
 
-export type PageId = 'home' | 'library' | 'history' | 'backtest' | 'settings' | 'mining_dashboard';
+export type PageId = 'home' | 'library' | 'history' | 'backtest' | 'timeseries' | 'settings' | 'mining_dashboard';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -34,6 +34,7 @@ export const Layout: React.FC<LayoutProps> = ({
     { id: 'library' as const, zh: '因子库', en: 'Library', icon: Database },
     { id: 'history' as const, zh: '运行历史', en: 'History', icon: History },
     { id: 'backtest' as const, zh: '组合回测', en: 'Backtest', icon: BarChart3 },
+    { id: 'timeseries' as const, zh: '时序回测', en: 'Time Series', icon: Activity },
     { id: 'settings' as const, zh: '系统设置', en: 'Settings', icon: SettingsIcon },
   ];
 
