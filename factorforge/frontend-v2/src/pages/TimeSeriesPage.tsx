@@ -153,7 +153,7 @@ export const TimeSeriesPage: React.FC<{ isActive: boolean }> = ({ isActive }) =>
             <label className="mb-1 block text-sm font-medium" htmlFor="ts-dir">{t('K 线数据目录', 'Bar data folder')}</label>
             <div className="flex gap-2">
               <input id="ts-dir" className={inputClass} value={dataDir} onChange={(e) => setDataDir(e.target.value)} placeholder="E:\data\crypto" />
-              <Button variant="outline" disabled={busy || running || !dataDir.trim() || dataDir === config?.dataDir} onClick={saveDataDir}>{t('保存', 'Save')}</Button>
+              <Button variant="outline" className="shrink-0 whitespace-nowrap" disabled={busy || running || !dataDir.trim() || dataDir === config?.dataDir} onClick={saveDataDir}>{t('保存', 'Save')}</Button>
             </div>
             {config && !Object.keys(config.symbols).length && (
               <p className="mt-1 text-xs text-amber-600">
@@ -209,7 +209,7 @@ export const TimeSeriesPage: React.FC<{ isActive: boolean }> = ({ isActive }) =>
           <div>
             <div className="mb-1 flex items-center justify-between">
               <label className="text-sm font-medium" htmlFor="ts-formulas">{t('因子公式（每行一个：名称 = 公式）', 'Factor formulas (one per line: name = formula)')}</label>
-              <Button variant="outline" disabled={!config?.libraryFormulas.length}
+              <Button variant="outline" className="shrink-0 whitespace-nowrap" disabled={!config?.libraryFormulas.length}
                 onClick={() => setFormulas(config!.libraryFormulas.map((f) => `${f.name} = ${f.expression}`).join('\n'))}>
                 {t('载入因子库可用公式', 'Load usable library formulas')} ({config?.libraryFormulas.length ?? 0})
               </Button>
