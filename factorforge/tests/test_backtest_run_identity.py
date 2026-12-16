@@ -3,6 +3,7 @@
 Every run writes into one shared results folder. The app used to load the
 newest metrics file there, so run A could display run B's results.
 """
+import asyncio
 import importlib.util
 import json
 import os
@@ -80,3 +81,32 @@ def test_both_backtest_commands_accept_a_run_id():
 
     for module in (run_backtest, kelly_expanding):
         assert "--run-id" in Path(module.__file__).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("saved, expected", [
+    pytest.param(
+        {"factor_source": "custom", "num_factors": 3,
+         "metrics": {"model": "pls5", "portfolio_mode": "long_short"},
+         "config": {"market": "sp500", "test_range": "2015-01-01 ~ 2025-12-31"}},
+        {"factorSource": "custom", "factorCount": 3, "model": "pls5", "portfolioMode": "long_short",
+         "marketLabel": "S&P 500", "testRange": "2015-01-01 ~ 2025-12-31"},
+        id="daily",
+    ),
+    pytest.param(
+        {"factor_source": "kelly_jkp", "num_factors": 147, "metrics": {},
+         "config": {"market": "sp500", "test_range": "2015-01-31 ~ 2025-12-31",
+                    "model_type": "lasso", "portfolio_mode": "long"}},
+        {"factorSource": "kelly_jkp", "factorCount": 147, "model": "lasso", "portfolioMode": "long",
+         "marketLabel": "S&P 500", "testRange": "2015-01-31 ~ 2025-12-31"},
+        id="kelly",
+    ),
+])
+def test_a_restored_run_is_described_by_its_own_settings(tmp_path, monkeypatch, app_module, saved, expected):
+    # The page falls back to its form when these are missing, so a PLS5 run read as LightGBM.
+    results = tmp_path / "data" / "results"
+    results.mkdir(parents=True)
+    (results / "run_backtest_metrics.json").write_text(json.dumps(saved))
+    monkeypatch.setattr(app_module, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(app_module, "tasks", {})
+    config = asyncio.run(app_module.latest_backtest()).data["task"]["config"]
+    assert {key: config.get(key) for key in expected} == expected
