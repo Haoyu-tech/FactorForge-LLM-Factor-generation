@@ -680,6 +680,83 @@ export async function cancelBacktest(taskId: string) {
   return request(`/api/v1/backtest/${taskId}`, { method: 'DELETE' });
 }
 
+// ========================== Time-series backtest ==========================
+
+export interface TimeSeriesFormula { name: string; expression: string }
+
+export interface TimeSeriesConfig {
+  dataDir: string;
+  /** Intervals available per symbol. */
+  symbols: Record<string, string[]>;
+  libraryFormulas: TimeSeriesFormula[];
+}
+
+export interface TimeSeriesParams {
+  symbol: string;
+  interval: string;
+  horizon: number;
+  mode: 'long' | 'long_short';
+  costBps: number;
+  refitMonths: number;
+  segments: Record<'train' | 'valid' | 'test', [string, string]>;
+  formulas: TimeSeriesFormula[];
+}
+
+export interface TimeSeriesSummary {
+  annualized_net_return: number;
+  annualized_volatility: number;
+  sharpe_ratio: number | null;
+  sharpe_t_stat: number | null;
+  max_drawdown: number;
+  annualized_gross_mean: number;
+  annualized_cost: number;
+  annualized_funding: number;
+  annualized_turnover: number;
+  breakeven_cost_bps: number | null;
+  average_exposure: number;
+}
+
+interface TimeSeriesIc { ic: number | null; t_stat: number | null; observations: number }
+
+export interface TimeSeriesTask {
+  taskId: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  message: string | null;
+  createdAt: string;
+  result: null | {
+    config: TimeSeriesParams;
+    skipped: Array<TimeSeriesFormula & { reason: string }>;
+    metrics: {
+      strategy: TimeSeriesSummary;
+      buy_and_hold: TimeSeriesSummary;
+      forecast_ic: TimeSeriesIc;
+      directional_accuracy: number | null;
+      validation_trials: Array<{ quantile: number; sharpe_ratio: number | null }>;
+      factor_ic: Array<{ name: string; train: TimeSeriesIc; valid: TimeSeriesIc; test: TimeSeriesIc }>;
+      cost_sensitivity: Array<{ cost_bps: number; annualized_net_return: number; sharpe_ratio: number | null }>;
+      yearly: Array<{ year: number; strategy: number; hold: number }>;
+      curve: Array<{ date: string; strategy: number; hold: number }>;
+      funding_included: boolean;
+    };
+  };
+}
+
+export async function getTimeSeriesConfig() {
+  return request<TimeSeriesConfig>('/api/v1/timeseries/config');
+}
+
+export async function startTimeSeries(params: TimeSeriesParams) {
+  return request<{ task: TimeSeriesTask }>('/api/v1/timeseries/start', { method: 'POST', body: JSON.stringify(params) });
+}
+
+export async function getLatestTimeSeries() {
+  return request<{ task: TimeSeriesTask | null }>('/api/v1/timeseries/latest');
+}
+
+export async function cancelTimeSeries(taskId: string) {
+  return request<{ task: TimeSeriesTask }>(`/api/v1/timeseries/${taskId}`, { method: 'DELETE' });
+}
+
 // ========================== Benchmark comparison ==========================
 
 export interface SettingDifference {
